@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish .s2plugin Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check tag matches manifest.source.json version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          grep -q "\"version\": *\"${TAG_VER}\"" manifest.source.json
+
+      - name: Prepare optional publisher signing key from GitHub Secrets
+        env:
+          SIGNING_PRIVATE_KEY: ${{ secrets.PLUGIN_SIGNING_PRIVATE_KEY }}
+          SIGNING_PUBLIC_KEY: ${{ secrets.PLUGIN_SIGNING_PUBLIC_KEY }}
+        run: |
+          mkdir -p build/keys
+          if [[ -n "${SIGNING_PRIVATE_KEY}" && -n "${SIGNING_PUBLIC_KEY}" ]]; then
+            printf '%s\n' "${SIGNING_PRIVATE_KEY}" > build/keys/publisher.private
+            printf '%s\n' "${SIGNING_PUBLIC_KEY}" > build/keys/publisher.public
+            chmod 600 build/keys/publisher.private
+          fi
+
+      - name: Build, sign, pack & verify multi-platform .s2plugin
+        env:
+          KEY_ID: ${{ vars.PLUGIN_SIGNING_KEY_ID || 'sub2api-codex-candy-eval-v1' }}
+        run: |
+          chmod +x build.sh
+          ./build.sh
+          cp build/keys/publisher.public dist/publisher.public
+          (cd dist && sha256sum *.s2plugin publisher.public > checksums.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/sub2api-codex-candy-eval.s2plugin
+            dist/sub2api-codex-candy-eval-unsigned.s2plugin
+            dist/publisher.public
+            dist/checksums.txt
+          generate_release_notes: true

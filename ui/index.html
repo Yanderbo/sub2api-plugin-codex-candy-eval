@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex 降智测试 (Sub2API Plugin)</title>
+  <link rel="stylesheet" href="assets/vendor/temml.css">
+  <link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+  <main class="page">
+    <header class="top-bar card">
+      <div class="brand-wrap">
+        <div class="brand-title">
+          <span class="brand-icon" data-icon="candy"></span>
+          <h1>Codex 降智测试</h1>
+          <span id="plugin-version-badge" class="tag mono">v0.1.0</span>
+          <span id="runtime-pill" class="verdict">检测中…</span>
+        </div>
+        <div class="tabs" role="tablist" aria-label="功能分区">
+          <button id="tab-candy" class="tab" role="tab" aria-selected="true" aria-controls="panel-candy" type="button">糖果题</button>
+          <button id="tab-fingerprint" class="tab" role="tab" aria-selected="false" aria-controls="panel-fingerprint" type="button">指纹检测</button>
+          <button id="tab-pelican" class="tab" role="tab" aria-selected="false" aria-controls="panel-pelican" type="button">画鹈鹕</button>
+          <button id="tab-settings" class="tab" role="tab" aria-selected="false" aria-controls="panel-settings" type="button">传输与设置</button>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <button id="btn-stop-all" class="btn danger compact" type="button" hidden data-tip="停止全部正在运行的评测任务">
+          <span data-icon="circle-pause"></span><span>停止全部</span>
+        </button>
+        <button id="btn-mask" class="btn ghost icon-button" type="button" aria-label="脱敏账号名称" data-tip="脱敏账号名称与邮箱（便于截图分享）">
+          <span data-icon="eye-off"></span>
+        </button>
+        <button id="btn-clear-all" class="btn ghost icon-button" type="button" aria-label="清空全部测试记录" data-tip="清空全部测试记录" disabled>
+          <span data-icon="trash-2"></span>
+        </button>
+        <button id="btn-refresh" class="btn ghost icon-button" type="button" aria-label="刷新账号与模型列表" data-tip="刷新宿主账号列表并探测上游 Codex 模型">
+          <span data-icon="rotate-cw"></span>
+        </button>
+      </div>
+    </header>
+
+    <section id="inactive-banner" class="banner warning" hidden>
+      <span class="banner-icon" data-icon="circle-alert"></span>
+      <div class="banner-body">
+        <strong>插件进程当前未运行（未启用状态）</strong>
+        <p>请先关闭此弹窗，在插件卡片右下角点击「启用」（可将灰度比例滑块设为 1%–100%）。启用后插件即可连接宿主账号目录执行糖果题、指纹检测与画鹈鹕，同时无损转发命中的 OpenAI OAuth 请求。</p>
+      </div>
+    </section>
+
+    <div id="flash-box" class="banner" hidden>
+      <span id="flash-icon" class="banner-icon"></span>
+      <div id="flash-text" class="banner-body"></div>
+      <button id="flash-close" class="notice-close" type="button" aria-label="关闭提示"><span data-icon="x"></span></button>
+    </div>
+
+    <section id="filter-bar" class="card filter-bar">
+      <div class="filter-left">
+        <span class="filter-title">OpenAI OAuth 账号</span>
+        <span id="account-count-badge" class="tag mono">0</span>
+        <label class="switch">
+          <input id="filter-schedulable-only" type="checkbox">
+          <span>仅显示可调度</span>
+        </label>
+        <span class="native-select compact-select">
+          <select id="filter-plan" aria-label="按订阅套餐筛选">
+            <option value="all">全部套餐</option>
+          </select>
+        </span>
+      </div>
+      <div class="filter-right">
+        <input id="custom-model-quick" class="compact-input mono" type="text" placeholder="输入自定义模型回车添加…">
+      </div>
+    </section>
+
+    <!-- 1. 糖果题面板 -->
+    <section id="panel-candy" class="tab-panel" role="tabpanel" aria-labelledby="tab-candy">
+      <div class="panel-intro">
+        <p>使用完整 Codex CLI 会话上下文（约 1.4 万输入 Token）让模型解答经典抽屉原理糖果题，回答包含独立数字 <b class="mono">21</b> 即判为正常，用于筛查账号降智或推理截断。</p>
+        <details class="problem">
+          <summary><span data-icon="chevron-right" data-class="chev"></span>查看完整糖果题提示词</summary>
+          <div class="problem-body">
+            <pre class="mono"><code id="candy-prompt-text"></code></pre>
+            <button class="copy-btn" type="button" data-copy-target="candy-prompt-text" data-tip="复制题目"><span data-icon="copy"></span></button>
+          </div>
+        </details>
+      </div>
+
+      <form id="candy-toolbar" class="card toolbar toolbar-4">
+        <label class="field">
+          <span class="field-label">测试模型</span>
+          <span class="native-select"><select id="candy-model"></select></span>
+        </label>
+        <label class="field">
+          <span class="field-label">推理强度</span>
+          <span class="native-select"><select id="candy-effort"></select></span>
+        </label>
+        <label class="field">
+          <span class="field-label">每账号次数</span>
+          <input id="candy-runs" class="mono" type="number" min="1" max="10" step="1" value="1" required>
+        </label>
+        <div class="toolbar-btns">
+          <button id="candy-clear-tab" class="btn ghost" type="button" disabled data-tip="仅清空糖果题历史记录"><span data-icon="trash-2"></span>清空</button>
+          <button id="candy-run-batch" class="btn primary" type="submit" disabled><span data-icon="play"></span><span id="candy-batch-label">测试全部</span></button>
+        </div>
+      </form>
+
+      <div class="legend">
+        <span><span data-icon="circle-check" data-class="mark ok"></span>答对 (21)</span>
+        <span><span data-icon="circle-x" data-class="mark bad"></span>答错 (疑似降智)</span>
+        <span><span data-icon="circle-alert" data-class="mark err"></span>请求出错</span>
+        <span><span data-icon="ban" data-class="mark skip"></span>不支持该模型</span>
+        <span><span data-icon="circle-check" data-class="mark ok dim"></span>其他模型/强度</span>
+        <span id="candy-rate-scope" class="legend-right"></span>
+      </div>
+
+      <section class="card list-card">
+        <div class="list-head candy-grid">
+          <div><input id="candy-select-all" type="checkbox" aria-label="全选可测试账号"></div>
+          <div>账号</div>
+          <div>最近一次</div>
+          <div>正确率</div>
+          <div>最近 20 次</div>
+          <div>操作</div>
+        </div>
+        <div id="candy-rows" class="rows-container"><div class="empty">正在加载账号与评测记录…</div></div>
+      </section>
+    </section>
+
+    <!-- 2. 指纹检测面板 -->
+    <section id="panel-fingerprint" class="tab-panel" role="tabpanel" aria-labelledby="tab-fingerprint" hidden>
+      <div class="panel-intro">
+        <p>从参考库的 36 道整数序列挑战中随机抽取 3 道，提取数值分布、块转移与位置勒让德特征，比对参考库模型指纹并给出归因概率（基于 LM Fingerpoint Detector）。</p>
+        <details class="problem">
+          <summary><span data-icon="chevron-right" data-class="chev"></span>查看数字指纹归因原理</summary>
+          <div class="problem-body principle-body">
+            <p>不同大模型在生成数百个 1–355 区间整数时，偏好的数值分布、区间密度、末位数字与相邻步长具有稳定的统计指纹。插件每次随机抽取 3 道挑战题并行采样，与内置的 60+ 模型参考库进行 LDA + 最近邻 + 位置序列联合评分。</p>
+            <p>当三条回答均满足有效数字阈值时计算 Softmax 归因概率；如测试 <code>gpt-6.1-sol</code> 命中 <code>gpt-6-astra/6.1-sol</code> 视为与测试模型一致。归因概率仅在参考库候选模型间分配，用于辅助核验上游真实模型身份。</p>
+          </div>
+        </details>
+      </div>
+
+      <form id="fingerprint-toolbar" class="card toolbar toolbar-3">
+        <label class="field">
+          <span class="field-label">测试模型（不含强度后缀）</span>
+          <span class="native-select"><select id="fingerprint-model"></select></span>
+        </label>
+        <label class="field">
+          <span class="field-label">每账号并发</span>
+          <input id="fingerprint-concurrency" class="mono" type="number" min="1" max="3" step="1" value="3" required>
+        </label>
+        <div class="toolbar-btns">
+          <button id="fingerprint-clear-tab" class="btn ghost" type="button" disabled data-tip="仅清空指纹检测记录"><span data-icon="trash-2"></span>清空</button>
+          <button id="fingerprint-run-batch" class="btn primary" type="submit" disabled><span data-icon="play"></span><span id="fingerprint-batch-label">测试全部</span></button>
+        </div>
+      </form>
+
+      <div class="legend">
+        <span id="fingerprint-cost">每个账号 3 次请求（失败或有效数字不足时自动重试）</span>
+      </div>
+
+      <section class="card list-card">
+        <div class="list-head fingerprint-grid">
+          <div><input id="fingerprint-select-all" type="checkbox" aria-label="全选可测试账号"></div>
+          <div>账号</div>
+          <div>归因结果</div>
+          <div>测试模型</div>
+          <div>测试时间</div>
+          <div>操作</div>
+        </div>
+        <div id="fingerprint-rows" class="rows-container"><div class="empty">正在加载…</div></div>
+      </section>
+    </section>
+
+    <!-- 3. 画鹈鹕面板 -->
+    <section id="panel-pelican" class="tab-panel" role="tabpanel" aria-labelledby="tab-pelican" hidden>
+      <div class="panel-intro">
+        <p>测试模型的复杂空间构图、长代码生成与指令遵从能力。原版生成 SVG 鹈鹕骑车 2D 动画页面；多合一版要求绘制机翼、孙悟空、秦始皇、北极熊并在图中喊出糖果题结果。</p>
+        <details class="problem">
+          <summary><span data-icon="chevron-right" data-class="chev"></span>查看当前版本的画鹈鹕题目</summary>
+          <div class="problem-body">
+            <pre class="mono"><code id="pelican-prompt-text"></code></pre>
+            <button class="copy-btn" type="button" data-copy-target="pelican-prompt-text" data-tip="复制题目"><span data-icon="copy"></span></button>
+          </div>
+        </details>
+      </div>
+
+      <form id="pelican-toolbar" class="card toolbar toolbar-4">
+        <label class="field">
+          <span class="field-label">测试模型</span>
+          <span class="native-select"><select id="pelican-model"></select></span>
+        </label>
+        <label class="field">
+          <span class="field-label">推理强度</span>
+          <span class="native-select"><select id="pelican-effort"></select></span>
+        </label>
+        <label class="field">
+          <span class="field-label">题目版本</span>
+          <span class="native-select"><select id="pelican-variant"></select></span>
+        </label>
+        <div class="toolbar-btns">
+          <button id="pelican-clear-tab" class="btn ghost" type="button" disabled data-tip="仅清空画鹈鹕记录"><span data-icon="trash-2"></span>清空</button>
+          <button id="pelican-run-batch" class="btn primary" type="submit" disabled><span data-icon="play"></span><span id="pelican-batch-label">测试全部</span></button>
+        </div>
+      </form>
+
+      <div class="legend">
+        <span>列表展示冻结在 1s 时刻的静态矢量缩略图，点击画面可放大播放完整 CSS/SMIL 动画并查看源码。</span>
+      </div>
+
+      <section class="card list-card">
+        <div class="list-head pelican-grid">
+          <div><input id="pelican-select-all" type="checkbox" aria-label="全选可测试账号"></div>
+          <div>账号</div>
+          <div>最近一次</div>
+          <div>缩略画面</div>
+          <div>操作</div>
+        </div>
+        <div id="pelican-rows" class="rows-container"><div class="empty">正在加载…</div></div>
+      </section>
+    </section>
+
+    <!-- 4. 传输与设置面板 -->
+    <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div class="settings-layout">
+        <section class="card settings-card">
+          <div class="section-head">
+            <h2>运行时与出站传输状态</h2>
+          </div>
+          <dl id="runtime-stats-dl" class="stats-grid"></dl>
+        </section>
+
+        <form id="config-form" class="card settings-card" autocomplete="off">
+          <div class="section-head">
+            <h2>OpenAI OAuth 传输与评测端点配置</h2>
+            <span id="dirty-badge" class="verdict warn" hidden>未保存修改</span>
+          </div>
+          <div class="settings-body">
+            <label class="field">
+              <span class="field-label">全局代理覆盖 (proxy_override，留空沿用宿主账号代理)</span>
+              <input type="text" name="proxy_override" placeholder="例如 socks5://user:pass@127.0.0.1:1080 或 http://127.0.0.1:7890">
+            </label>
+
+            <div class="settings-grid-4">
+              <label class="field">
+                <span class="field-label">拨号超时 (秒)</span>
+                <input type="number" name="dial_timeout_seconds" min="1" max="120" required>
+              </label>
+              <label class="field">
+                <span class="field-label">响应头超时 (0=不限)</span>
+                <input type="number" name="response_header_timeout_seconds" min="0" max="600" required>
+              </label>
+              <label class="field">
+                <span class="field-label">空闲连接超时 (秒)</span>
+                <input type="number" name="idle_conn_timeout_seconds" min="1" max="600" required>
+              </label>
+              <label class="field">
+                <span class="field-label">单主机最大空闲连接</span>
+                <input type="number" name="max_idle_conns_per_host" min="1" max="256" required>
+              </label>
+            </div>
+
+            <div class="settings-grid-2">
+              <label class="field">
+                <span class="field-label">Codex Responses 评测端点</span>
+                <input type="text" name="codex_responses_url" class="mono">
+              </label>
+              <label class="field">
+                <span class="field-label">Codex 模型清单端点</span>
+                <input type="text" name="codex_models_url" class="mono">
+              </label>
+            </div>
+
+            <label class="field">
+              <span class="field-label">自定义补充模型列表（每行或逗号分隔一个模型 ID，会合并到下拉框中）</span>
+              <textarea name="custom_models" rows="2" class="mono" placeholder="gpt-6.2-astra, gpt-6.1-sol, gpt-5.4"></textarea>
+            </label>
+
+            <label class="field">
+              <span class="field-label">附加出站请求头（每行一条 Name: value，仅在请求未携带该头时补充）</span>
+              <textarea name="extra_headers" rows="2" class="mono" placeholder="X-Custom-Header: value"></textarea>
+            </label>
+
+            <label class="field">
+              <span class="field-label">连通性测试地址 (test_url)</span>
+              <input type="text" name="test_url" class="mono">
+            </label>
+
+            <label class="checkbox-line">
+              <input type="checkbox" name="insecure_skip_verify">
+              <span>跳过上游 TLS 证书校验（仅限本地抓包或自签网关调试）</span>
+            </label>
+
+            <div class="settings-actions">
+              <button type="submit" class="btn primary" id="btn-save-config">保存配置</button>
+              <button type="button" class="btn ghost" id="btn-save-and-test">保存并测试连通性</button>
+              <button type="button" class="btn ghost" id="btn-reload-config">恢复已存配置</button>
+            </div>
+            <p id="settings-msg" class="settings-msg" hidden></p>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- 确认清空弹窗 -->
+    <dialog id="dialog-confirm-clear" class="confirm-dialog">
+      <form method="dialog">
+        <h2 id="confirm-clear-title">清空测试记录？</h2>
+        <p>该操作会删除所选类别在所有账号下的历史记录，且不可撤销。正在进行中的测试不受影响。</p>
+        <div class="dialog-actions">
+          <button class="btn ghost" value="cancel" autofocus>取消</button>
+          <button class="btn danger" value="confirm">确认清空</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- 指纹详情弹窗 -->
+    <dialog id="dialog-fingerprint" class="result-dialog">
+      <div class="section-head result-dialog-head">
+        <h2 id="dialog-fingerprint-title">指纹检测详情</h2>
+        <button id="dialog-fingerprint-close" class="btn ghost icon-button" type="button" aria-label="关闭"><span data-icon="x"></span></button>
+      </div>
+      <div id="dialog-fingerprint-body" class="result-dialog-body"></div>
+    </dialog>
+
+    <!-- 鹈鹕画面弹窗 -->
+    <dialog id="dialog-pelican" class="result-dialog">
+      <div class="section-head result-dialog-head">
+        <h2 id="dialog-pelican-title">鹈鹕画面预览</h2>
+        <div class="dialog-head-actions">
+          <button id="dialog-pelican-toggle-code" class="btn ghost compact" type="button"><span data-icon="copy"></span><span>查看源码</span></button>
+          <button id="dialog-pelican-close" class="btn ghost icon-button" type="button" aria-label="关闭"><span data-icon="x"></span></button>
+        </div>
+      </div>
+      <div id="dialog-pelican-body" class="result-dialog-body"></div>
+    </dialog>
+
+    <div id="tip" class="tip" role="tooltip" hidden></div>
+  </main>
+
+  <script src="assets/vendor/markdown-it.min.js"></script>
+  <script src="assets/vendor/markdown-it-cjk-friendly.min.js"></script>
+  <script src="assets/vendor/temml.min.js"></script>
+  <script src="assets/vendor/texmath.js"></script>
+  <script src="assets/bridge-v1.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>
