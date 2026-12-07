@@ -28,17 +28,19 @@ jobs:
           TAG_VER="${GITHUB_REF_NAME#v}"
           grep -q "\"version\": *\"${TAG_VER}\"" manifest.source.json
 
-      - name: Prepare optional publisher signing key from GitHub Secrets
+      - name: Prepare publisher signing key from GitHub Secrets
         env:
           SIGNING_PRIVATE_KEY: ${{ secrets.PLUGIN_SIGNING_PRIVATE_KEY }}
           SIGNING_PUBLIC_KEY: ${{ secrets.PLUGIN_SIGNING_PUBLIC_KEY }}
         run: |
           mkdir -p build/keys
-          if [[ -n "${SIGNING_PRIVATE_KEY}" && -n "${SIGNING_PUBLIC_KEY}" ]]; then
-            printf '%s\n' "${SIGNING_PRIVATE_KEY}" > build/keys/publisher.private
-            printf '%s\n' "${SIGNING_PUBLIC_KEY}" > build/keys/publisher.public
-            chmod 600 build/keys/publisher.private
+          if [[ -z "${SIGNING_PRIVATE_KEY}" || -z "${SIGNING_PUBLIC_KEY}" ]]; then
+            echo "::error::PLUGIN_SIGNING_PRIVATE_KEY / PLUGIN_SIGNING_PUBLIC_KEY secrets are required so releases keep a stable publisher key."
+            exit 1
           fi
+          printf '%s\n' "${SIGNING_PRIVATE_KEY}" > build/keys/publisher.private
+          printf '%s\n' "${SIGNING_PUBLIC_KEY}" > build/keys/publisher.public
+          chmod 600 build/keys/publisher.private
 
       - name: Build, sign, pack & verify multi-platform .s2plugin
         env:

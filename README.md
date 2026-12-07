@@ -22,15 +22,27 @@
 
 ## 安装与部署
 
+### 0. 下载预编译插件包（无需编译）
+
+前往 [Releases](https://github.com/Yanderbo/sub2api-plugin-codex-candy-eval/releases/latest) 下载：
+
+| 文件 | 说明 |
+| --- | --- |
+| `sub2api-codex-candy-eval.s2plugin` | **推荐**，已签名，内置 `linux-amd64` / `linux-arm64` / `darwin-amd64` / `darwin-arm64` / `windows-amd64` 五平台二进制 |
+| `sub2api-codex-candy-eval-unsigned.s2plugin` | 未签名版本，仅用于 `allow_unsigned: true` 的测试环境 |
+| `publisher.public` / `checksums.txt` | 发布者公钥与 SHA-256 校验和 |
+
+`.s2plugin` 是一个完整安装包，Sub2API 会根据宿主平台自动选择其中对应的二进制，**直接上传即可，无需解压或单独放置可执行文件**。
+
 ### 1. 配置 Sub2API 信任插件签名
 
-插件默认由 Ed25519 私钥签名（包内附带 `signature.json`）。在 Sub2API 的 `config.yaml` 中添加构建输出的发布者公钥：
+插件由 Ed25519 私钥签名（包内附带 `signature.json`）。在 Sub2API 的 `config.yaml`（Docker 部署通常为挂载数据目录下的 `config.yaml`）中添加发布者公钥，然后**重启 Sub2API**：
 
 ```yaml
 plugins:
   allow_unsigned: false
   trusted_publishers:
-    sub2api-codex-candy-eval-v1: "<构建生成的 publisher.public Base64 公钥>"
+    sub2api-codex-candy-eval-v1: "ZQBXEbuTdVtE+crbgc5yRRha4Mr1wwAHtDFQMy/wm0c="
 ```
 
 > 若在本地测试环境希望直接使用未签名包（`dist/sub2api-codex-candy-eval-unsigned.s2plugin`），可在测试期间临时设置 `plugins.allow_unsigned: true`。
