@@ -355,7 +355,9 @@
   function buildBatchTargetPayload(test) {
     var targets = batchTargets(test);
     if (!targets.length) return null;
-    if (state.selected[test].size === 0 && !state.schedulableOnly && state.planFilter === "all") {
+    // “测试全部/测试所选”即对列表中当前每个可测账号发起与单账号按钮完全相同的测试，显式下发账号 ID 列表；
+    // 仅当账号数超过单次 ID 上限（2000）且未筛选/勾选时回退为 all: true。
+    if (targets.length > 2000 && state.selected[test].size === 0 && !state.schedulableOnly && state.planFilter === "all") {
       return { all: true };
     }
     return { account_ids: targets.map(function (a) { return a.id; }) };
@@ -1491,6 +1493,13 @@
     $("fingerprint-clear-tab").addEventListener("click", function () { askClear("fingerprint", "清空全部指纹检测记录？"); });
     $("pelican-clear-tab").addEventListener("click", function () { askClear("pelican", "清空全部画鹈鹕记录？"); });
 
+    // 宿主 iframe 为 sandbox="allow-scripts"（无 allow-forms），任何表单提交（含 method="dialog"）都会被浏览器静默拦截且不触发 submit 事件，
+    // 因此所有按钮一律使用 type="button" + click 事件。
+    document.querySelectorAll("#dialog-confirm-clear [data-dialog-close]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        $("dialog-confirm-clear").close(btn.getAttribute("data-dialog-close"));
+      });
+    });
     $("dialog-confirm-clear").addEventListener("close", function () {
       if ($("dialog-confirm-clear").returnValue === "confirm" && state.pendingClearTarget) {
         sendAction({ type: "clear_records", target_test: state.pendingClearTarget });
@@ -1511,8 +1520,10 @@
     // 表单批量提交
     $("candy-model").addEventListener("change", renderCandyTab);
     $("candy-effort").addEventListener("change", renderCandyTab);
-    $("candy-toolbar").addEventListener("submit", function (e) {
-      e.preventDefault();
+    ["candy-toolbar", "fingerprint-toolbar", "pelican-toolbar", "config-form"].forEach(function (id) {
+      $(id).addEventListener("submit", function (e) { e.preventDefault(); });
+    });
+    $("candy-run-batch").addEventListener("click", function () {
       var target = buildBatchTargetPayload("candy");
       if (!target) return;
       sendAction(Object.assign({
@@ -1523,8 +1534,7 @@
       }, target));
     });
 
-    $("fingerprint-toolbar").addEventListener("submit", function (e) {
-      e.preventDefault();
+    $("fingerprint-run-batch").addEventListener("click", function () {
       var target = buildBatchTargetPayload("fingerprint");
       if (!target) return;
       sendAction(Object.assign({
@@ -1535,8 +1545,7 @@
     });
 
     $("pelican-variant").addEventListener("change", updatePelicanPromptText);
-    $("pelican-toolbar").addEventListener("submit", function (e) {
-      e.preventDefault();
+    $("pelican-run-batch").addEventListener("click", function () {
       var target = buildBatchTargetPayload("pelican");
       if (!target) return;
       sendAction(Object.assign({
@@ -1653,8 +1662,8 @@
     // 传输配置保存与测试
     var cfgForm = $("config-form");
     cfgForm.addEventListener("input", function () { $("dirty-badge").hidden = false; });
-    cfgForm.addEventListener("submit", function (e) {
-      e.preventDefault();
+    $("btn-save-config").addEventListener("click", function () {
+      if (typeof cfgForm.reportValidity === "function" && !cfgForm.reportValidity()) return;
       saveSettingsOnly();
     });
     $("btn-save-and-test").addEventListener("click", function () {

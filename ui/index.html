@@ -14,7 +14,7 @@
         <div class="brand-title">
           <span class="brand-icon" data-icon="candy"></span>
           <h1>Codex 降智测试</h1>
-          <span id="plugin-version-badge" class="tag mono">v0.1.1</span>
+          <span id="plugin-version-badge" class="tag mono">v0.1.2</span>
           <span id="runtime-pill" class="verdict">检测中…</span>
         </div>
         <div class="tabs" role="tablist" aria-label="功能分区">
@@ -105,7 +105,7 @@
         </label>
         <div class="toolbar-btns">
           <button id="candy-clear-tab" class="btn ghost" type="button" disabled data-tip="仅清空糖果题历史记录"><span data-icon="trash-2"></span>清空</button>
-          <button id="candy-run-batch" class="btn primary" type="submit" disabled><span data-icon="play"></span><span id="candy-batch-label">测试全部</span></button>
+          <button id="candy-run-batch" class="btn primary" type="button" disabled><span data-icon="play"></span><span id="candy-batch-label">测试全部</span></button>
         </div>
       </form>
 
@@ -155,7 +155,7 @@
         </label>
         <div class="toolbar-btns">
           <button id="fingerprint-clear-tab" class="btn ghost" type="button" disabled data-tip="仅清空指纹检测记录"><span data-icon="trash-2"></span>清空</button>
-          <button id="fingerprint-run-batch" class="btn primary" type="submit" disabled><span data-icon="play"></span><span id="fingerprint-batch-label">测试全部</span></button>
+          <button id="fingerprint-run-batch" class="btn primary" type="button" disabled><span data-icon="play"></span><span id="fingerprint-batch-label">测试全部</span></button>
         </div>
       </form>
 
@@ -204,7 +204,7 @@
         </label>
         <div class="toolbar-btns">
           <button id="pelican-clear-tab" class="btn ghost" type="button" disabled data-tip="仅清空画鹈鹕记录"><span data-icon="trash-2"></span>清空</button>
-          <button id="pelican-run-batch" class="btn primary" type="submit" disabled><span data-icon="play"></span><span id="pelican-batch-label">测试全部</span></button>
+          <button id="pelican-run-batch" class="btn primary" type="button" disabled><span data-icon="play"></span><span id="pelican-batch-label">测试全部</span></button>
         </div>
       </form>
 
@@ -296,7 +296,7 @@
             </label>
 
             <div class="settings-actions">
-              <button type="submit" class="btn primary" id="btn-save-config">保存配置</button>
+              <button type="button" class="btn primary" id="btn-save-config">保存配置</button>
               <button type="button" class="btn ghost" id="btn-save-and-test">保存并测试连通性</button>
               <button type="button" class="btn ghost" id="btn-reload-config">恢复已存配置</button>
             </div>
@@ -308,12 +308,12 @@
 
     <!-- 确认清空弹窗 -->
     <dialog id="dialog-confirm-clear" class="confirm-dialog">
-      <form method="dialog">
+      <form>
         <h2 id="confirm-clear-title">清空测试记录？</h2>
         <p>该操作会删除所选类别在所有账号下的历史记录，且不可撤销。正在进行中的测试不受影响。</p>
         <div class="dialog-actions">
-          <button class="btn ghost" value="cancel" autofocus>取消</button>
-          <button class="btn danger" value="confirm">确认清空</button>
+          <button type="button" class="btn ghost" data-dialog-close="cancel" autofocus>取消</button>
+          <button type="button" class="btn danger" data-dialog-close="confirm">确认清空</button>
         </div>
       </form>
     </dialog>

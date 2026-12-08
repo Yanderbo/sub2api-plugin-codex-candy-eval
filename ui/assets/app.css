@@ -267,7 +267,7 @@ html, body {
   border-color: var(--accent);
   color: #ffffff;
 }
-.btn.primary:hover:not(:disabled) { filter: brightness(1.06); }
+.btn.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
 .btn.ghost {
   background: var(--control-bg);
   border-color: var(--control-line);
@@ -280,6 +280,7 @@ html, body {
   border-color: var(--danger-line);
   color: var(--danger-ink);
 }
+.btn.danger:hover:not(:disabled) { background: var(--danger-soft); filter: brightness(0.95); }
 .btn.compact { height: 30px; padding: 0 10px; font-size: 12.5px; }
 .btn.icon-button { width: 32px; height: 32px; padding: 0; }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -289,6 +290,7 @@ html, body {
   border-color: var(--warning-line);
   color: var(--warning-ink);
 }
+.btn.queued:hover:not(:disabled) { background: var(--warning-soft); filter: brightness(0.95); }
 
 .field { display: grid; gap: 4px; min-width: 0; }
 .field-label { color: var(--muted); font-size: 12px; font-weight: 500; }
