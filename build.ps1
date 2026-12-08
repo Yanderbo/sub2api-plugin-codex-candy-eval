@@ -42,10 +42,13 @@ foreach ($target in $Targets) {
     $runtimeArgs += "$target=$binPath"
 }
 
+Write-Host "==> Bundling UI into single-file HTML..."
+go run ./cmd/bundleui -src ui -out build/ui-dist
+
 Write-Host "==> Packing signed .s2plugin bundle -> $Output"
 & build/tools/s2plugin.exe pack `
     -manifest manifest.source.json `
-    -ui ui `
+    -ui build/ui-dist `
     -signing-key "$KeyPrefix.private" `
     -key-id $KeyId `
     -output $Output `
@@ -65,7 +68,7 @@ Write-Host "==> Verifying package signature and compatibility..."
 $unsignedOutput = "dist/sub2api-codex-candy-eval-unsigned.s2plugin"
 & build/tools/s2plugin.exe pack `
     -manifest manifest.source.json `
-    -ui ui `
+    -ui build/ui-dist `
     -output $unsignedOutput `
     @runtimeArgs
 

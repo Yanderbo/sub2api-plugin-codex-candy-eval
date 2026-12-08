@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "io.sub2api.codex-candy-eval",
   "name": "Codex 降智测试 (Candy Eval)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "在 Sub2API 中用糖果题、模型数字指纹归因与画鹈鹕批量评测 OpenAI OAuth (Codex) 账号降智与真实身份，兼容标准 OpenAI OAuth 出站传输协议。",
   "author": "sub2api-codex-candy-eval",
   "requires": {

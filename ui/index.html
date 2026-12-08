@@ -14,7 +14,7 @@
         <div class="brand-title">
           <span class="brand-icon" data-icon="candy"></span>
           <h1>Codex 降智测试</h1>
-          <span id="plugin-version-badge" class="tag mono">v0.1.0</span>
+          <span id="plugin-version-badge" class="tag mono">v0.1.1</span>
           <span id="runtime-pill" class="verdict">检测中…</span>
         </div>
         <div class="tabs" role="tablist" aria-label="功能分区">
@@ -35,7 +35,7 @@
         <button id="btn-clear-all" class="btn ghost icon-button" type="button" aria-label="清空全部测试记录" data-tip="清空全部测试记录" disabled>
           <span data-icon="trash-2"></span>
         </button>
-        <button id="btn-refresh" class="btn ghost icon-button" type="button" aria-label="刷新账号与模型列表" data-tip="刷新宿主账号列表并探测上游 Codex 模型">
+        <button id="btn-refresh" class="btn ghost icon-button" type="button" aria-label="刷新当前状态" data-tip="即时刷新当前运行状态与评测进度（免验证）">
           <span data-icon="rotate-cw"></span>
         </button>
       </div>
@@ -70,6 +70,9 @@
         </span>
       </div>
       <div class="filter-right">
+        <button id="btn-sync-accounts" class="btn ghost compact" type="button" data-tip="立即从宿主同步账号列表并探测上游 Codex 模型目录">
+          <span data-icon="rotate-cw"></span><span>同步账号/模型</span>
+        </button>
         <input id="custom-model-quick" class="compact-input mono" type="text" placeholder="输入自定义模型回车添加…">
       </div>
     </section>
@@ -339,11 +342,11 @@
     <div id="tip" class="tip" role="tooltip" hidden></div>
   </main>
 
-  <script src="assets/vendor/markdown-it.min.js"></script>
-  <script src="assets/vendor/markdown-it-cjk-friendly.min.js"></script>
-  <script src="assets/vendor/temml.min.js"></script>
-  <script src="assets/vendor/texmath.js"></script>
   <script src="assets/bridge-v1.js"></script>
   <script src="assets/app.js"></script>
+  <script defer src="assets/vendor/markdown-it.min.js"></script>
+  <script defer src="assets/vendor/markdown-it-cjk-friendly.min.js"></script>
+  <script defer src="assets/vendor/temml.min.js"></script>
+  <script defer src="assets/vendor/texmath.js"></script>
 </body>
 </html>

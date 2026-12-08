@@ -32,12 +32,13 @@ keygen:
 	@if [ ! -f build/keys/publisher.private ]; then $(S2PLUGIN) keygen -out build/keys/publisher; fi
 
 pack: build
+	go run ./cmd/bundleui -src ui -out build/ui-dist
 	@set -e; args=""; for t in $(ALL_TARGETS); do \
 	  os=$${t%-*}; ext=""; if [ "$$os" = "windows" ]; then ext=".exe"; fi; \
 	  args="$$args -runtime $$t=$(BIN)/$$t/plugin$$ext"; \
 	done; \
 	sign=""; if [ -f "$(SIGNING_KEY)" ] && [ -n "$(KEY_ID)" ]; then sign="-signing-key $(SIGNING_KEY) -key-id $(KEY_ID)"; fi; \
-	$(S2PLUGIN) pack -manifest manifest.source.json -ui ui -output $(PACKAGE) $$args $$sign
+	$(S2PLUGIN) pack -manifest manifest.source.json -ui build/ui-dist -output $(PACKAGE) $$args $$sign
 
 verify:
 	@if [ -f "build/keys/publisher.public" ]; then \

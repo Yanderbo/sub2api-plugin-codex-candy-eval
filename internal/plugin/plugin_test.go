@@ -20,6 +20,7 @@ import (
 	"github.com/feeeei/sub2api-plugin-framework/sdk"
 
 	pluginroot "github.com/sub2api-plugins/sub2api-plugin-codex-candy-eval"
+	"github.com/sub2api-plugins/sub2api-plugin-codex-candy-eval/internal/fingerprint"
 )
 
 func testInfo() sdk.Info {
@@ -350,5 +351,267 @@ func TestNotConfiguredIsNotSent(t *testing.T) {
 	var te *hostemu.TransportError
 	if !errors.As(err, &te) || te.RequestSent || !strings.Contains(te.Code, "NOT_CONFIGURED") {
 		t.Fatalf("expected not-sent NOT_CONFIGURED error, got %v", err)
+	}
+}
+
+func TestApplyConfigNonBlockingAndBoundedRunAll(t *testing.T) {
+	origRetry := retryDelay
+	retryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { retryDelay = origRetry })
+
+	var inFlight, peakInFlight atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backend-api/codex/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6.1-sol"}]}`)
+			return
+		}
+		cur := inFlight.Add(1)
+		for {
+			prev := peakInFlight.Load()
+			if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(60 * time.Millisecond)
+		inFlight.Add(-1)
+		writeSSECompleted(w, "答案是 21", 100, 10, 0)
+	}))
+	defer upstream.Close()
+
+	const totalAccounts = 14
+	hostSvc := hostemu.NewMemoryHostServices()
+	for i := 1; i <= totalAccounts; i++ {
+		hostSvc.AddAccount(
+			hostemu.AccountRecord{
+				ID:          int64(200 + i),
+				Platform:    "openai",
+				AccountType: "oauth",
+				Name:        fmt.Sprintf("Codex-%02d", i),
+				Status:      "active",
+				Schedulable: true,
+			},
+			&hostemu.IdentityRecord{
+				Token:   fakeCodexJWT("plus", fmt.Sprintf("u%d@example.com", i)),
+				Headers: http.Header{"Chatgpt-Account-Id": {fmt.Sprintf("ws-%d", i)}},
+			},
+		)
+	}
+
+	h := plugintest.New(t, newTestPlugin(t), plugintest.WithHostServices(hostSvc))
+	ctx := context.Background()
+
+	// 先等待后台完成账号首轮加载，再触发全量运行
+	baseCfg, _ := json.Marshal(map[string]any{
+		"codex_responses_url": upstream.URL + "/backend-api/codex/responses",
+		"codex_models_url":    upstream.URL + "/backend-api/codex/models",
+		"test_url":            upstream.URL + "/backend-api/codex/models",
+	})
+	if _, err := h.ValidateAndApplyConfig(ctx, baseCfg); err != nil {
+		t.Fatalf("base ValidateAndApplyConfig: %v", err)
+	}
+
+	// 等待账号列表就绪
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		health, _ := h.Health(ctx)
+		var snap map[string]any
+		_ = json.Unmarshal([]byte(health.GetStatusJson()), &snap)
+		if accts, _ := snap["accounts"].([]any); len(accts) == totalAccounts {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 发送全量运行（携带 10 分钟前时间戳，同时验证运行期实时指令不受客户端时钟偏差影响）
+	runCfg, _ := json.Marshal(map[string]any{
+		"codex_responses_url": upstream.URL + "/backend-api/codex/responses",
+		"codex_models_url":    upstream.URL + "/backend-api/codex/models",
+		"test_url":            upstream.URL + "/backend-api/codex/models",
+		"action": map[string]any{
+			"id":           "cmd-run-all-bounded",
+			"issued_at_ms": time.Now().Add(-10 * time.Minute).UnixMilli(),
+			"type":         "run_candy",
+			"all":          true,
+			"model":        "gpt-6.1-sol",
+			"effort":       "low",
+			"runs":         1,
+		},
+	})
+	started := time.Now()
+	if _, err := h.ValidateAndApplyConfig(ctx, runCfg); err != nil {
+		t.Fatalf("run_all ValidateAndApplyConfig: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("ApplyConfig blocked too long (%v); expected non-blocking dispatch", elapsed)
+	}
+
+	// 等待全部 14 个账号完成
+	waitDeadline := time.Now().Add(8 * time.Second)
+	completed := false
+	for time.Now().Before(waitDeadline) {
+		health, err := h.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health: %v", err)
+		}
+		var snap map[string]any
+		_ = json.Unmarshal([]byte(health.GetStatusJson()), &snap)
+		accts, _ := snap["accounts"].([]any)
+		doneCount := 0
+		for _, item := range accts {
+			m := item.(map[string]any)
+			if candies, _ := m["candies"].([]any); len(candies) == 1 && m["running"] == nil {
+				doneCount++
+			}
+		}
+		if doneCount == totalAccounts {
+			completed = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !completed {
+		t.Fatal("timed out waiting for all 14 accounts to complete")
+	}
+	if peak := int(peakInFlight.Load()); peak > evalGlobalConcurrency {
+		t.Fatalf("peak concurrent upstream requests = %d, exceeded evalGlobalConcurrency = %d", peak, evalGlobalConcurrency)
+	}
+}
+
+func TestRefreshAccountsBoundedAndCached(t *testing.T) {
+	var modelCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backend-api/codex/models" {
+			modelCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6.1-sol"},{"slug":"gpt-5.4"}]}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	const totalAccounts = 18
+	hostSvc := hostemu.NewMemoryHostServices()
+	for i := 1; i <= totalAccounts; i++ {
+		hostSvc.AddAccount(
+			hostemu.AccountRecord{
+				ID:          int64(300 + i),
+				Platform:    "openai",
+				AccountType: "oauth",
+				Name:        fmt.Sprintf("Refresh-%02d", i),
+				Status:      "active",
+				Schedulable: true,
+			},
+			&hostemu.IdentityRecord{
+				Token:   fakeCodexJWT("pro", fmt.Sprintf("r%d@example.com", i)),
+				Headers: http.Header{"Version": {"0.150.0"}},
+			},
+		)
+	}
+
+	h := plugintest.New(t, newTestPlugin(t), plugintest.WithHostServices(hostSvc))
+	ctx := context.Background()
+
+	applyRefresh := func(id string) {
+		raw, _ := json.Marshal(map[string]any{
+			"codex_responses_url": upstream.URL + "/backend-api/codex/responses",
+			"codex_models_url":    upstream.URL + "/backend-api/codex/models",
+			"test_url":            upstream.URL + "/backend-api/codex/models",
+			"action": map[string]any{
+				"id":           id,
+				"issued_at_ms": time.Now().UnixMilli(),
+				"type":         "refresh_accounts",
+			},
+		})
+		started := time.Now()
+		if _, err := h.ValidateAndApplyConfig(ctx, raw); err != nil {
+			t.Fatalf("refresh ValidateAndApplyConfig: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+			t.Fatalf("refresh ApplyConfig took too long: %v", elapsed)
+		}
+	}
+
+	applyRefresh("cmd-refresh-1")
+	deadline := time.Now().Add(5 * time.Second)
+	finished := false
+	for time.Now().Before(deadline) {
+		health, _ := h.Health(ctx)
+		var snap map[string]any
+		_ = json.Unmarshal([]byte(health.GetStatusJson()), &snap)
+		lastAct, _ := snap["last_action"].(map[string]any)
+		if lastAct != nil && lastAct["id"] == "cmd-refresh-1-done" && snap["refreshing"] == false {
+			finished = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !finished {
+		t.Fatal("timed out waiting for refresh_accounts to finish")
+	}
+	// 单次探测严格受限（初始抽样 <=3 + 手动 <=12），绝不无上限打爆全部账号
+	if calls := int(modelCalls.Load()); calls == 0 || calls > autoProbeMaxAccounts+manualProbeMaxAccounts {
+		t.Fatalf("unexpected model probe call count = %d (want 1..%d)", calls, autoProbeMaxAccounts+manualProbeMaxAccounts)
+	}
+}
+
+func TestStatusSnapshotHardBudgetUnderGRPCLimit(t *testing.T) {
+	p := newTestPlugin(t)
+	bigAnswer := strings.Repeat("糖果抽屉原理推导过程21 ", 250) // ~7 KB UTF-8
+	bigHTML := "<svg xmlns=\"http://www.w3.org/2000/svg\">" + strings.Repeat("<circle r=\"1\"/>", 4000) + "</svg>"
+	now := time.Now().UTC()
+
+	p.stateMu.Lock()
+	for i := 1; i <= 40; i++ {
+		id := strconv.Itoa(i)
+		p.cachedAccounts = append(p.cachedAccounts, AccountMeta{
+			ID:          id,
+			NumericID:   int64(i),
+			Name:        fmt.Sprintf("Acct-%02d", i),
+			Platform:    "openai",
+			AccountType: "oauth",
+			Status:      "active",
+			Schedulable: true,
+		})
+		for j := 0; j < historyLimit; j++ {
+			ts := now.Add(-time.Duration(i*historyLimit+j) * time.Second)
+			p.candies[id] = append(p.candies[id], CandyRecord{
+				BaseRecord: BaseRecord{ID: fmt.Sprintf("c-%d-%d", i, j), Time: ts, Model: "gpt-6.1-sol", Status: "correct"},
+				Effort:     "low",
+				Answer:     bigAnswer,
+			})
+			p.pelicans[id] = append(p.pelicans[id], PelicanRecord{
+				BaseRecord: BaseRecord{ID: fmt.Sprintf("p-%d-%d", i, j), Time: ts, Model: "gpt-6.1-sol", Status: "completed"},
+				Effort:     "low",
+				Variant:    "original",
+				HTML:       bigHTML,
+				HasHTML:    true,
+			})
+			p.fingerprints[id] = append(p.fingerprints[id], FingerprintRecord{
+				BaseRecord: BaseRecord{ID: fmt.Sprintf("f-%d-%d", i, j), Time: ts, Model: "gpt-6.1-sol", Status: "completed"},
+				Samples: []FingerprintSample{
+					{Challenge: fingerprint.Challenge{Prompt: strings.Repeat("seq ", 100)}, Text: strings.Repeat("12, ", 400)},
+				},
+				Attribution: &fingerprint.Attribution{
+					Prediction: "gpt-6-astra",
+					Results:    make([]fingerprint.Candidate, 18),
+				},
+			})
+		}
+	}
+	p.stateMu.Unlock()
+
+	p.rebuildStatusSnapshotNow()
+	health := p.Health(context.Background())
+	if !health.Healthy {
+		t.Fatal("expected healthy snapshot")
+	}
+	if len(health.StatusJSON) == 0 || len(health.StatusJSON) > statusSnapshotHardLimit {
+		t.Fatalf("status_json size = %d bytes, want 1..%d bytes", len(health.StatusJSON), statusSnapshotHardLimit)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(health.StatusJSON, &parsed); err != nil {
+		t.Fatalf("status_json is not valid JSON: %v", err)
 	}
 }

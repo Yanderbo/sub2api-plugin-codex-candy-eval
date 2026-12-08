@@ -35,10 +35,13 @@ for target in "${TARGETS[@]}"; do
   RUNTIME_ARGS+=("-runtime" "${target}=${bin_path}")
 done
 
+echo "==> Bundling UI into single-file HTML..."
+go run ./cmd/bundleui -src ui -out build/ui-dist
+
 echo "==> Packing signed .s2plugin bundle -> ${OUTPUT}"
 ./build/tools/s2plugin pack \
   -manifest manifest.source.json \
-  -ui ui \
+  -ui build/ui-dist \
   -signing-key "${KEY_PREFIX}.private" \
   -key-id "${KEY_ID}" \
   -output "${OUTPUT}" \
@@ -56,7 +59,7 @@ echo "==> Verifying package..."
 
 ./build/tools/s2plugin pack \
   -manifest manifest.source.json \
-  -ui ui \
+  -ui build/ui-dist \
   -output "dist/sub2api-codex-candy-eval-unsigned.s2plugin" \
   "${RUNTIME_ARGS[@]}"
 

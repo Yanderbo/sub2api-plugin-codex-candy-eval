@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"sync"
 )
 
 //go:embed data/shared_detector.bin
@@ -33,26 +34,35 @@ type Challenge struct {
 //go:embed data/enrollment-suite.json
 var suiteJSON []byte
 
-var suite = func() []Challenge {
-	var entries []struct {
-		System        string `json:"system"`
-		UserPrefix    string `json:"user_prefix"`
-		Prompt        string `json:"prompt"`
-		ExpectedCount int    `json:"expected_count"`
-	}
-	decodeJSON(suiteJSON, &entries)
-	challenges := make([]Challenge, len(entries))
-	for i, entry := range entries {
-		prompt := entry.Prompt
-		if entry.UserPrefix != "" {
-			prompt = entry.UserPrefix + "\n\nFinal task:\n" + prompt
+var (
+	suiteOnce sync.Once
+	suiteList []Challenge
+)
+
+func getSuite() []Challenge {
+	suiteOnce.Do(func() {
+		var entries []struct {
+			System        string `json:"system"`
+			UserPrefix    string `json:"user_prefix"`
+			Prompt        string `json:"prompt"`
+			ExpectedCount int    `json:"expected_count"`
 		}
-		challenges[i] = Challenge{entry.System, prompt, entry.ExpectedCount}
-	}
-	return challenges
-}()
+		decodeJSON(suiteJSON, &entries)
+		challenges := make([]Challenge, len(entries))
+		for i, entry := range entries {
+			prompt := entry.Prompt
+			if entry.UserPrefix != "" {
+				prompt = entry.UserPrefix + "\n\nFinal task:\n" + prompt
+			}
+			challenges[i] = Challenge{entry.System, prompt, entry.ExpectedCount}
+		}
+		suiteList = challenges
+	})
+	return suiteList
+}
 
 func Challenges() [ChallengeCount]Challenge {
+	suite := getSuite()
 	var challenges [ChallengeCount]Challenge
 	for i, index := range rand.Perm(len(suite))[:ChallengeCount] {
 		challenges[i] = suite[index]
@@ -128,7 +138,18 @@ type detector struct {
 	referenceNorms [][]float64
 }
 
-var sharedDetector = decodeDetector(detectorFile, detectorModelsJSON)
+var (
+	sharedDetectorOnce sync.Once
+	sharedDetectorInst detector
+)
+
+// getSharedDetector 按需惰性解码约 5.2 MiB 的参考库二进制文件，避免插件冷启动或临时校验进程承担额外解码与内存开销。
+func getSharedDetector() *detector {
+	sharedDetectorOnce.Do(func() {
+		sharedDetectorInst = decodeDetector(detectorFile, detectorModelsJSON)
+	})
+	return &sharedDetectorInst
+}
 
 // A little-endian header length and padded JSON header precede the float32 byte planes.
 func decodeDetector(file, modelsJSON []byte) detector {

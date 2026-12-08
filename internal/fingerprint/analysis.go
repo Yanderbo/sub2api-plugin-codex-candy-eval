@@ -96,7 +96,7 @@ func Prepare(text string, expected int) Reply {
 
 // Analyze returns nil when none of the replies contains enough valid numbers.
 func Analyze(replies []Reply) *Attribution {
-	d := &sharedDetector
+	d := getSharedDetector()
 	r := &Attribution{}
 	var accepted [][]int
 	for i, reply := range replies {

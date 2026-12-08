@@ -3,6 +3,7 @@
 
   var DEFAULT_MODEL = "gpt-6.1-sol";
   var DEFAULT_EFFORT = "low";
+  var BRIDGE_TIMEOUT_MS = 25000;
   var EFFORT_OPTIONS = [
     ["none", "none (默认)"],
     ["low", "low"],
@@ -55,30 +56,56 @@
     });
   }
 
-  // Markdown + LaTeX (Temml) 安全渲染器（禁用外链与外部图片）
+  // 按需惰性初始化 Markdown + LaTeX (Temml) 渲染器并缓存渲染结果，避免打开插件或轮询时阻塞主线程。
   var mdRenderer = null;
-  if (typeof window.markdownit === "function") {
-    mdRenderer = window.markdownit({ breaks: true }).disable(["link", "image", "autolink"]);
-    if (typeof window.markdownItCjkFriendly === "function") {
-      mdRenderer.use(window.markdownItCjkFriendly);
+  var mdHasTex = false;
+  var markdownCache = new Map();
+
+  function getMarkdownRenderer() {
+    var texReady = typeof window.texmath === "function" && Boolean(window.temml);
+    if (mdRenderer && (mdHasTex || !texReady)) return mdRenderer;
+    if (typeof window.markdownit === "function") {
+      var r = window.markdownit({ breaks: true }).disable(["link", "image", "autolink"]);
+      if (typeof window.markdownItCjkFriendly === "function") {
+        r.use(window.markdownItCjkFriendly);
+      }
+      if (texReady) {
+        r.use(window.texmath, { engine: window.temml, delimiters: ["dollars", "brackets"] });
+      }
+      mdRenderer = r;
+      mdHasTex = texReady;
+      markdownCache.clear();
     }
-    if (typeof window.texmath === "function" && window.temml) {
-      mdRenderer.use(window.texmath, { engine: window.temml, delimiters: ["dollars", "brackets"] });
-    }
+    return mdRenderer;
   }
 
   function renderMarkdown(text) {
     if (!text) return "";
-    if (mdRenderer) {
-      try { return mdRenderer.render(String(text)); } catch (_) {}
+    var raw = String(text);
+    var renderer = getMarkdownRenderer();
+    if (!renderer) {
+      return "<pre>" + esc(raw) + "</pre>";
     }
-    return "<pre>" + esc(text) + "</pre>";
+    var cached = markdownCache.get(raw);
+    if (cached !== undefined) return cached;
+    var rendered;
+    try {
+      rendered = renderer.render(raw);
+    } catch (_) {
+      rendered = "<pre>" + esc(raw) + "</pre>";
+    }
+    if (markdownCache.size >= 200) {
+      var oldest = markdownCache.keys().next().value;
+      if (oldest !== undefined) markdownCache.delete(oldest);
+    }
+    markdownCache.set(raw, rendered);
+    return rendered;
   }
 
-  // 创建 UI Bridge（若在本地脱离宿主直接打开 HTML 调试，提供空壳兜底避免抛错）
+  // 创建 UI Bridge（超时与宿主 30 秒待答窗口对齐为 25 秒；脱离宿主调试时提供空壳兜底）
   var bridge = null;
   try {
-    bridge = window.Sub2ApiPluginBridge.create({ timeoutMs: 28000 });
+    bridge = window.Sub2ApiPluginBridge.create({ timeoutMs: BRIDGE_TIMEOUT_MS });
   } catch (_) {
     bridge = {
       ready: function () {},
@@ -94,6 +121,14 @@
     };
   }
 
+  var lastResizedHeight = 0;
+  function ensureResize(height) {
+    if (height && height !== lastResizedHeight) {
+      lastResizedHeight = height;
+      bridge.resize(height);
+    }
+  }
+
   // 全局内存状态（sandbox="allow-scripts" 下不可依赖 localStorage）
   var state = {
     activeTab: "candy",
@@ -102,6 +137,7 @@
     planFilter: "all",
     runtimeHealthy: false,
     runtimeMessage: "",
+    statusLoaded: false,
     statusData: null,
     accounts: [],
     models: [],
@@ -125,6 +161,8 @@
       custom_models: []
     },
     busyAction: false,
+    manualRefreshing: false,
+    serverRefreshing: false,
     lastSeenActionID: "",
     selected: {
       candy: new Set(),
@@ -155,7 +193,7 @@
       return;
     }
     box.className = "banner " + (level || "");
-    $("flash-icon").innerHTML = icon(level === "error" ? "circle-alert" : level === "warning" ? "circle-alert" : "circle-check");
+    $("flash-icon").innerHTML = icon(level === "error" || level === "warning" ? "circle-alert" : "circle-check");
     $("flash-text").textContent = text;
     box.hidden = false;
   }
@@ -314,6 +352,114 @@
     return vis;
   }
 
+  function buildBatchTargetPayload(test) {
+    var targets = batchTargets(test);
+    if (!targets.length) return null;
+    if (state.selected[test].size === 0 && !state.schedulableOnly && state.planFilter === "all") {
+      return { all: true };
+    }
+    return { account_ids: targets.map(function (a) { return a.id; }) };
+  }
+
+  // ==================== 键值增量 DOM 渲染（参考 CPA renderList，避免轮询整表销毁与 Shadow DOM 重建） ====================
+  var renderedLists = new Map();
+
+  function parseRowNode(html) {
+    var tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    return tpl.content.firstElementChild;
+  }
+
+  function patchDOMNode(node, next) {
+    if (node.nodeName !== next.nodeName) {
+      node.replaceWith(next);
+      return next;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      if (node.nodeValue !== next.nodeValue) node.nodeValue = next.nodeValue;
+      return node;
+    }
+    // 保留已挂载且内容一致的鹈鹕 Shadow DOM 舞台，避免轮询更新行状态时反复 DOMParser 重建。
+    if (node.hasAttribute("data-pelican-stage") &&
+        next.hasAttribute("data-pelican-stage") &&
+        node.getAttribute("data-pelican-stage") === next.getAttribute("data-pelican-stage") &&
+        node.getAttribute("data-pelican-hash") === next.getAttribute("data-pelican-hash")) {
+      return node;
+    }
+    if (node.isEqualNode(next)) return node;
+
+    var oldAttrs = Array.from(node.attributes);
+    for (var i = 0; i < oldAttrs.length; i++) {
+      var oldName = oldAttrs[i].name;
+      if (oldName === "data-mounted-key") continue;
+      if (!next.hasAttribute(oldName)) node.removeAttribute(oldName);
+    }
+    var newAttrs = next.attributes;
+    for (var j = 0; j < newAttrs.length; j++) {
+      var attr = newAttrs[j];
+      if (node.getAttribute(attr.name) !== attr.value) node.setAttribute(attr.name, attr.value);
+    }
+    if (node instanceof HTMLInputElement) {
+      node.checked = next.checked;
+      node.disabled = next.disabled;
+    } else if (node instanceof HTMLButtonElement) {
+      node.disabled = next.disabled;
+    }
+
+    var oldChildren = Array.from(node.childNodes);
+    var newChildren = Array.from(next.childNodes);
+    for (var k = 0; k < newChildren.length; k++) {
+      if (oldChildren[k]) patchDOMNode(oldChildren[k], newChildren[k]);
+      else node.appendChild(newChildren[k]);
+    }
+    for (var m = newChildren.length; m < oldChildren.length; m++) {
+      oldChildren[m].remove();
+    }
+    return node;
+  }
+
+  function renderKeyedList(container, items, renderRowHTML, emptyText) {
+    var prev = renderedLists.get(container) || { rows: new Map(), empty: "" };
+    if (!items.length) {
+      var emptyHTML = '<div class="empty">' + esc(emptyText) + "</div>";
+      if (prev.empty !== emptyHTML) container.innerHTML = emptyHTML;
+      renderedLists.set(container, { rows: new Map(), empty: emptyHTML });
+      return false;
+    }
+    var nextRows = new Map();
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var html = renderRowHTML(item);
+      var existing = prev.rows.get(item.id);
+      if (existing && existing.html === html) {
+        nextRows.set(item.id, existing);
+      } else {
+        var freshNode = parseRowNode(html);
+        var patched = existing ? patchDOMNode(existing.node, freshNode) : freshNode;
+        nextRows.set(item.id, { html: html, node: patched });
+      }
+    }
+    renderedLists.set(container, { rows: nextRows, empty: "" });
+
+    var kept = new Set();
+    nextRows.forEach(function (entry) { kept.add(entry.node); });
+    var cursor = container.firstChild;
+    function dropStale() {
+      while (cursor && !kept.has(cursor)) {
+        var sibling = cursor.nextSibling;
+        cursor.remove();
+        cursor = sibling;
+      }
+    }
+    nextRows.forEach(function (entry) {
+      dropStale();
+      if (entry.node === cursor) cursor = cursor.nextSibling;
+      else container.insertBefore(entry.node, cursor);
+    });
+    dropStale();
+    return true;
+  }
+
   function renderAccountCell(a, isOpen) {
     var plan = planBadgeInfo(a.plan_type);
     var tags = '<span class="tag mono">#' + esc(a.id) + "</span>" +
@@ -340,9 +486,18 @@
     if (a.running) {
       var progText = a.running.total > 1 ? (" " + (a.running.done || 0) + "/" + a.running.total) : "";
       if (a.running.test === test) {
+        if (a.running.cancelling) {
+          return '<button class="btn danger compact" type="button" disabled>' +
+            icon("loader-circle", "spin") + '<span class="mono">停止中</span></button>';
+        }
+        if (a.running.queued) {
+          return '<button class="btn queued compact" type="button" data-cancel-acct="' + esc(a.id) + '" ' +
+            (state.busyAction ? "disabled" : "") + ' data-tip="等待并发槽位中，点击可取消">' +
+            icon("clock") + '<span>排队中</span></button>';
+        }
         return '<button class="btn danger compact" type="button" data-cancel-acct="' + esc(a.id) + '" ' +
-          (state.busyAction || a.running.cancelling ? "disabled" : "") + ' data-tip="点击中断该账号正在进行的评测">' +
-          icon("loader-circle", "spin") + '<span class="mono">' + (a.running.cancelling ? "停止中" : "停止" + progText) + "</span></button>";
+          (state.busyAction ? "disabled" : "") + ' data-tip="点击中断该账号正在进行的评测">' +
+          icon("loader-circle", "spin") + '<span class="mono">停止' + progText + "</span></button>";
       }
       return '<button class="btn ghost compact" type="button" disabled data-tip="正在进行其他测试">' +
         icon("loader-circle", "spin") + "<span>忙碌</span></button>";
@@ -372,6 +527,63 @@
     return r.model === curModel && (r.effort || "none") === curEffort;
   }
 
+  function renderCandyRowHTML(a) {
+    var recs = a.candies || [];
+    var last = recs.length ? recs[recs.length - 1] : null;
+    var graded = recs.filter(function (r) { return candyScopeMatches(r) && (r.status === "correct" || r.status === "wrong"); });
+    var correctCount = graded.filter(function (r) { return r.status === "correct"; }).length;
+    var rateHTML = graded.length
+      ? '<div class="rate"><b class="mono">' + Math.round((correctCount / graded.length) * 100) + '%</b><small class="mono">' + correctCount + "/" + graded.length + "</small></div>"
+      : '<span class="none">—</span>';
+
+    var marksHTML = '<div class="marks">' + recs.map(function (r) {
+      var st = CANDY_STATUS[r.status] || CANDY_STATUS.failed;
+      var dim = candyScopeMatches(r) ? "" : " dim";
+      return '<button class="mark-hit" type="button" data-candy-tip="1" data-acct="' + esc(a.id) + '" data-rec="' + esc(r.id) + '">' +
+        icon(st[1], "mark " + st[0] + dim) + "</button>";
+    }).join("") + "</div>";
+
+    var latestHTML = last
+      ? '<div class="latest-top">' + candyVerdictHTML(last) + metricHTML("astroid", "模型", modelDisplay(last.model, last.effort)) + "</div>" +
+        '<div class="metrics">' + usageMetricsHTML(last) + "</div>"
+      : '<span class="none">尚未测试</span>';
+
+    var isOpen = state.expanded.candy.has(a.id);
+    var historyHTML = "";
+    if (isOpen) {
+      var cards = recs.slice().reverse().map(function (r) {
+        var ansKey = a.id + ":" + r.id;
+        var expanded = state.expandedAnswers.has(ansKey);
+        var bodyContent = r.error ? esc(r.error) : renderMarkdown(r.answer || "");
+        return '<article class="history-card">' +
+          '<div class="history-card-head"><div class="result-meta">' +
+            metricHTML("calendar", "时间", fmtTime(r.time)) +
+            metricHTML("astroid", "模型", modelDisplay(r.model, r.effort)) +
+          '</div><div class="metrics">' + usageMetricsHTML(r) + "</div></div>" +
+          '<div class="history-card-body"><div class="answer-box ' + (expanded ? "expanded" : "") + '">' +
+            '<div class="answer-head">' + candyVerdictHTML(r) +
+              '<button class="answer-toggle" type="button" data-toggle-answer="' + esc(ansKey) + '">' +
+                icon("chevron-right", "chev") + "<span>" + (expanded ? "收起回答" : "展开完整回答") + "</span></button>" +
+            "</div>" +
+            '<div class="answer-content ' + (r.error ? "error" : "markdown") + '">' + bodyContent + "</div>" +
+          "</div></div></article>";
+      }).join("");
+      historyHTML = '<div class="history-panel"><div class="history-title">最近 ' + recs.length + ' 次糖果题记录（点击展开查看完整推导）</div>' +
+        '<div class="result-history">' + (cards || '<div class="none">暂无记录</div>') + "</div></div>";
+    }
+
+    return '<div class="row ' + (isOpen ? "open" : "") + '">' +
+      '<div class="list-row row-main candy-grid" data-row-acct="' + esc(a.id) + '" data-row-test="candy">' +
+        '<label class="select-cell"><input type="checkbox" data-select-acct="' + esc(a.id) + '" data-select-test="candy" ' +
+          (state.selected.candy.has(a.id) ? "checked " : "") + (isAccountRunnable(a) ? "" : "disabled") + "></label>" +
+        renderAccountCell(a, isOpen) +
+        '<div class="latest">' + latestHTML + "</div>" +
+        "<div>" + rateHTML + "</div>" +
+        "<div>" + marksHTML + "</div>" +
+        "<div>" + renderActionCell("candy", a) + "</div>" +
+      "</div>" + historyHTML + "</div>";
+  }
+
   function renderCandyTab() {
     var curModel = $("candy-model").value;
     var curEffort = $("candy-effort").value || "none";
@@ -380,7 +592,7 @@
     var vis = visibleAccounts();
     var targets = batchTargets("candy");
     var selCount = state.selected.candy.size;
-    $("candy-batch-label").textContent = selCount > 0 ? "测试所选 (" + targets.length + ")" : "测试全部 (" + targets.length + ")";
+    $("candy-batch-label").textContent = state.busyAction ? "提交中…" : (selCount > 0 ? "测试所选 (" + targets.length + ")" : "测试全部 (" + targets.length + ")");
     $("candy-run-batch").disabled = !state.runtimeHealthy || state.busyAction || targets.length === 0;
     $("candy-clear-tab").disabled = !state.runtimeHealthy || state.busyAction || !state.accounts.some(function (a) { return (a.candies || []).length > 0; });
 
@@ -388,68 +600,7 @@
     $("candy-select-all").checked = runnableVis.length > 0 && runnableVis.every(function (a) { return state.selected.candy.has(a.id); });
     $("candy-select-all").disabled = runnableVis.length === 0;
 
-    var container = $("candy-rows");
-    if (vis.length === 0) {
-      container.innerHTML = '<div class="empty">' + esc(emptyAccountsMessage()) + "</div>";
-      return;
-    }
-
-    container.innerHTML = vis.map(function (a) {
-      var recs = a.candies || [];
-      var last = recs.length ? recs[recs.length - 1] : null;
-      var graded = recs.filter(function (r) { return candyScopeMatches(r) && (r.status === "correct" || r.status === "wrong"); });
-      var correctCount = graded.filter(function (r) { return r.status === "correct"; }).length;
-      var rateHTML = graded.length
-        ? '<div class="rate"><b class="mono">' + Math.round((correctCount / graded.length) * 100) + '%</b><small class="mono">' + correctCount + "/" + graded.length + "</small></div>"
-        : '<span class="none">—</span>';
-
-      var marksHTML = '<div class="marks">' + recs.map(function (r) {
-        var st = CANDY_STATUS[r.status] || CANDY_STATUS.failed;
-        var dim = candyScopeMatches(r) ? "" : " dim";
-        return '<button class="mark-hit" type="button" data-candy-tip="1" data-acct="' + esc(a.id) + '" data-rec="' + esc(r.id) + '">' +
-          icon(st[1], "mark " + st[0] + dim) + "</button>";
-      }).join("") + "</div>";
-
-      var latestHTML = last
-        ? '<div class="latest-top">' + candyVerdictHTML(last) + metricHTML("astroid", "模型", modelDisplay(last.model, last.effort)) + "</div>" +
-          '<div class="metrics">' + usageMetricsHTML(last) + "</div>"
-        : '<span class="none">尚未测试</span>';
-
-      var isOpen = state.expanded.candy.has(a.id);
-      var historyHTML = "";
-      if (isOpen) {
-        var cards = recs.slice().reverse().map(function (r) {
-          var ansKey = a.id + ":" + r.id;
-          var expanded = state.expandedAnswers.has(ansKey);
-          var bodyContent = r.error ? esc(r.error) : renderMarkdown(r.answer || "");
-          return '<article class="history-card">' +
-            '<div class="history-card-head"><div class="result-meta">' +
-              metricHTML("calendar", "时间", fmtTime(r.time)) +
-              metricHTML("astroid", "模型", modelDisplay(r.model, r.effort)) +
-            '</div><div class="metrics">' + usageMetricsHTML(r) + "</div></div>" +
-            '<div class="history-card-body"><div class="answer-box ' + (expanded ? "expanded" : "") + '">' +
-              '<div class="answer-head">' + candyVerdictHTML(r) +
-                '<button class="answer-toggle" type="button" data-toggle-answer="' + esc(ansKey) + '">' +
-                  icon("chevron-right", "chev") + "<span>" + (expanded ? "收起回答" : "展开完整回答") + "</span></button>" +
-              "</div>" +
-              '<div class="answer-content ' + (r.error ? "error" : "markdown") + '">' + bodyContent + "</div>" +
-            "</div></div></article>";
-        }).join("");
-        historyHTML = '<div class="history-panel"><div class="history-title">最近 ' + recs.length + ' 次糖果题记录（点击展开查看完整推导）</div>' +
-          '<div class="result-history">' + (cards || '<div class="none">暂无记录</div>') + "</div></div>";
-      }
-
-      return '<div class="row ' + (isOpen ? "open" : "") + '">' +
-        '<div class="list-row row-main candy-grid" data-row-acct="' + esc(a.id) + '" data-row-test="candy">' +
-          '<label class="select-cell"><input type="checkbox" data-select-acct="' + esc(a.id) + '" data-select-test="candy" ' +
-            (state.selected.candy.has(a.id) ? "checked " : "") + (isAccountRunnable(a) ? "" : "disabled") + "></label>" +
-          renderAccountCell(a, isOpen) +
-          '<div class="latest">' + latestHTML + "</div>" +
-          "<div>" + rateHTML + "</div>" +
-          "<div>" + marksHTML + "</div>" +
-          "<div>" + renderActionCell("candy", a) + "</div>" +
-        "</div>" + historyHTML + "</div>";
-    }).join("");
+    renderKeyedList($("candy-rows"), vis, renderCandyRowHTML, emptyAccountsMessage());
   }
 
   // ==================== 2. 指纹检测渲染 ====================
@@ -474,6 +625,11 @@
 
   function fpOutcomeHTML(r, prog) {
     if (prog && prog.test === "fingerprint") {
+      if (prog.queued && !prog.cancelling) {
+        return '<div class="outcome"><span class="outcome-icon">' + icon("clock") + '</span>' +
+          '<div class="outcome-copy"><div class="outcome-title">排队等待并发槽位…</div>' +
+          '<div class="outcome-detail">批量评测按并发上限自动顺序执行</div></div></div>';
+      }
       return '<div class="outcome"><span class="outcome-icon">' + icon("loader-circle", "spin") + '</span>' +
         '<div class="outcome-copy"><div class="outcome-title">' + (prog.cancelling ? "正在停止" : "正在采样挑战") +
         ' <span class="mono">' + (prog.done || 0) + "/" + (prog.total || 3) + "</span></div>" +
@@ -506,12 +662,53 @@
       (r.status === "partial" ? " · 部分样本有效" : "") + "</div></div></div>";
   }
 
+  function renderFingerprintRowHTML(a) {
+    var recs = a.fingerprints || [];
+    var last = recs.length ? recs[recs.length - 1] : null;
+    var isOpen = state.expanded.fingerprint.has(a.id);
+    var historyHTML = "";
+    if (isOpen) {
+      var cards = recs.slice().reverse().map(function (r) {
+        return '<article class="history-card">' +
+          '<div class="history-card-head"><div class="result-meta">' +
+            metricHTML("calendar", "时间", fmtTime(r.time)) +
+            metricHTML("astroid", "模型", r.model) +
+          '</div><div class="metrics">' + usageMetricsHTML(r) + "</div></div>" +
+          '<div class="history-card-body">' + fpOutcomeHTML(r, null) +
+            '<button class="btn ghost compact" type="button" data-fp-detail="' + esc(r.id) + '" data-fp-acct="' + esc(a.id) + '">' +
+              icon("chart") + "<span>详情</span></button>" +
+          "</div></article>";
+      }).join("");
+      historyHTML = '<div class="history-panel"><div class="history-title">历史指纹归因记录</div>' +
+        '<div class="result-history">' + (cards || '<div class="none">暂无记录</div>') + "</div></div>";
+    }
+
+    var resultCell = fpOutcomeHTML(last, a.running);
+    if (last && !a.running) {
+      resultCell = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+        resultCell +
+        '<button class="btn ghost compact" type="button" data-fp-detail="' + esc(last.id) + '" data-fp-acct="' + esc(a.id) + '">' +
+        icon("chart") + "<span>详情</span></button></div>";
+    }
+
+    return '<div class="row ' + (isOpen ? "open" : "") + '">' +
+      '<div class="list-row row-main fingerprint-grid" data-row-acct="' + esc(a.id) + '" data-row-test="fingerprint">' +
+        '<label class="select-cell"><input type="checkbox" data-select-acct="' + esc(a.id) + '" data-select-test="fingerprint" ' +
+          (state.selected.fingerprint.has(a.id) ? "checked " : "") + (isAccountRunnable(a) ? "" : "disabled") + "></label>" +
+        renderAccountCell(a, isOpen) +
+        "<div>" + resultCell + "</div>" +
+        '<div class="mono" style="font-size:12px;color:var(--muted);">' + esc((a.running && a.running.model) || (last && last.model) || "—") + "</div>" +
+        '<div class="mono" style="font-size:12px;color:var(--muted);">' + esc(last ? fmtTime(last.time, false) : "—") + "</div>" +
+        "<div>" + renderActionCell("fingerprint", a) + "</div>" +
+      "</div>" + historyHTML + "</div>";
+  }
+
   function renderFingerprintTab() {
     var vis = visibleAccounts();
     var targets = batchTargets("fingerprint");
     var selCount = state.selected.fingerprint.size;
     var reqCount = (state.fingerprintConfig && state.fingerprintConfig.requests) || 3;
-    $("fingerprint-batch-label").textContent = selCount > 0 ? "测试所选 (" + targets.length + ")" : "测试全部 (" + targets.length + ")";
+    $("fingerprint-batch-label").textContent = state.busyAction ? "提交中…" : (selCount > 0 ? "测试所选 (" + targets.length + ")" : "测试全部 (" + targets.length + ")");
     $("fingerprint-run-batch").disabled = !state.runtimeHealthy || state.busyAction || targets.length === 0;
     $("fingerprint-clear-tab").disabled = !state.runtimeHealthy || state.busyAction || !state.accounts.some(function (a) { return (a.fingerprints || []).length > 0; });
     $("fingerprint-cost").textContent = "每个账号随机抽取 " + reqCount + " 道数字挑战（预计共 " + (targets.length * reqCount) + " 次请求）";
@@ -520,52 +717,7 @@
     $("fingerprint-select-all").checked = runnableVis.length > 0 && runnableVis.every(function (a) { return state.selected.fingerprint.has(a.id); });
     $("fingerprint-select-all").disabled = runnableVis.length === 0;
 
-    var container = $("fingerprint-rows");
-    if (vis.length === 0) {
-      container.innerHTML = '<div class="empty">' + esc(emptyAccountsMessage()) + "</div>";
-      return;
-    }
-
-    container.innerHTML = vis.map(function (a) {
-      var recs = a.fingerprints || [];
-      var last = recs.length ? recs[recs.length - 1] : null;
-      var isOpen = state.expanded.fingerprint.has(a.id);
-      var historyHTML = "";
-      if (isOpen) {
-        var cards = recs.slice().reverse().map(function (r) {
-          return '<article class="history-card">' +
-            '<div class="history-card-head"><div class="result-meta">' +
-              metricHTML("calendar", "时间", fmtTime(r.time)) +
-              metricHTML("astroid", "模型", r.model) +
-            '</div><div class="metrics">' + usageMetricsHTML(r) + "</div></div>" +
-            '<div class="history-card-body">' + fpOutcomeHTML(r, null) +
-              '<button class="btn ghost compact" type="button" data-fp-detail="' + esc(r.id) + '" data-fp-acct="' + esc(a.id) + '">' +
-                icon("chart") + "<span>详情</span></button>" +
-            "</div></article>";
-        }).join("");
-        historyHTML = '<div class="history-panel"><div class="history-title">历史指纹归因记录</div>' +
-          '<div class="result-history">' + (cards || '<div class="none">暂无记录</div>') + "</div></div>";
-      }
-
-      var resultCell = fpOutcomeHTML(last, a.running);
-      if (last && !a.running) {
-        resultCell = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-          resultCell +
-          '<button class="btn ghost compact" type="button" data-fp-detail="' + esc(last.id) + '" data-fp-acct="' + esc(a.id) + '">' +
-          icon("chart") + "<span>详情</span></button></div>";
-      }
-
-      return '<div class="row ' + (isOpen ? "open" : "") + '">' +
-        '<div class="list-row row-main fingerprint-grid" data-row-acct="' + esc(a.id) + '" data-row-test="fingerprint">' +
-          '<label class="select-cell"><input type="checkbox" data-select-acct="' + esc(a.id) + '" data-select-test="fingerprint" ' +
-            (state.selected.fingerprint.has(a.id) ? "checked " : "") + (isAccountRunnable(a) ? "" : "disabled") + "></label>" +
-          renderAccountCell(a, isOpen) +
-          "<div>" + resultCell + "</div>" +
-          '<div class="mono" style="font-size:12px;color:var(--muted);">' + esc((a.running && a.running.model) || (last && last.model) || "—") + "</div>" +
-          '<div class="mono" style="font-size:12px;color:var(--muted);">' + esc(last ? fmtTime(last.time, false) : "—") + "</div>" +
-          "<div>" + renderActionCell("fingerprint", a) + "</div>" +
-        "</div>" + historyHTML + "</div>";
-    }).join("");
+    renderKeyedList($("fingerprint-rows"), vis, renderFingerprintRowHTML, emptyAccountsMessage());
   }
 
   function openFingerprintModal(acctID, recID) {
@@ -602,6 +754,8 @@
               '<span class="mono" style="text-align:right;">' + (c.probability != null ? fmtPercent(c.probability) : c.score.toFixed(2)) + "</span>" +
               "</div>";
           }).join("") + "</div>";
+      } else {
+        body += '<p style="color:var(--muted);font-size:12.5px;margin-top:10px;">该条较早记录为节省快照体积仅保留归因摘要，未内联完整候选排行与样本明细。</p>';
       }
     } else {
       body += fpOutcomeHTML(rec, null);
@@ -662,7 +816,7 @@
   function mountPelicanShadowStage(hostEl, rawHTML, freeze) {
     if (!hostEl || !rawHTML) return;
     var key = hashText(rawHTML) + (freeze ? ":frozen" : ":live");
-    if (hostEl.dataset.mountedKey === key) return;
+    if (hostEl.dataset.mountedKey === key && hostEl.shadowRoot) return;
     hostEl.dataset.mountedKey = key;
 
     var parser = new DOMParser();
@@ -756,16 +910,56 @@
     }
     var stageKey = acctID + ":" + r.id;
     return '<div class="preview">' +
-      '<div class="pelican-shadow-host" data-pelican-stage="' + esc(stageKey) + '" data-pelican-freeze="1"></div>' +
+      '<div class="pelican-shadow-host" data-pelican-stage="' + esc(stageKey) + '" data-pelican-hash="' + esc(hashText(r.html)) + '" data-pelican-freeze="1"></div>' +
       '<button class="preview-open" type="button" data-open-pelican="' + esc(r.id) + '" data-pelican-acct="' + esc(acctID) + '" aria-label="点击放大播放鹈鹕动画"></button>' +
       "</div>";
+  }
+
+  function renderPelicanRowHTML(a) {
+    var recs = a.pelicans || [];
+    var last = recs.length ? recs[recs.length - 1] : null;
+    var latestHTML = last
+      ? '<div class="latest-top">' + pelicanVerdictHTML(last) +
+          metricHTML("astroid", "模型", modelDisplay(last.model, last.effort)) +
+          metricHTML("layers", "版本", last.variant === "all-in-one" ? "多合一版" : "原版") + "</div>" +
+        '<div class="metrics">' + usageMetricsHTML(last) + "</div>" +
+        (last.error ? '<div style="color:var(--danger-ink);font-size:11.5px;margin-top:3px;">' + esc(last.error) + "</div>" : "")
+      : '<span class="none">尚未测试</span>';
+
+    var isOpen = state.expanded.pelican.has(a.id);
+    var historyHTML = "";
+    if (isOpen) {
+      var cards = recs.slice().reverse().map(function (r) {
+        return '<article class="history-card">' +
+          '<div class="history-card-head"><div class="result-meta">' +
+            metricHTML("calendar", "时间", fmtTime(r.time)) +
+            metricHTML("astroid", "模型", modelDisplay(r.model, r.effort)) +
+            metricHTML("layers", "版本", r.variant === "all-in-one" ? "多合一版" : "原版") +
+          '</div><div class="metrics">' + usageMetricsHTML(r) + "</div></div>" +
+          '<div class="history-card-body">' +
+            (r.error ? '<div>' + pelicanVerdictHTML(r) + '<p style="color:var(--danger-ink);font-size:12px;margin:6px 0 0;">' + esc(r.error) + "</p></div>" : pelicanPreviewBoxHTML(a.id, r)) +
+          "</div></article>";
+      }).join("");
+      historyHTML = '<div class="history-panel"><div class="history-title">画鹈鹕历史作品集（点击缩略图放大播放动画）</div>' +
+        '<div class="result-history">' + (cards || '<div class="none">暂无记录</div>') + "</div></div>";
+    }
+
+    return '<div class="row ' + (isOpen ? "open" : "") + '">' +
+      '<div class="list-row row-main pelican-grid" data-row-acct="' + esc(a.id) + '" data-row-test="pelican">' +
+        '<label class="select-cell"><input type="checkbox" data-select-acct="' + esc(a.id) + '" data-select-test="pelican" ' +
+          (state.selected.pelican.has(a.id) ? "checked " : "") + (isAccountRunnable(a) ? "" : "disabled") + "></label>" +
+        renderAccountCell(a, isOpen) +
+        '<div class="latest">' + latestHTML + "</div>" +
+        "<div>" + pelicanPreviewBoxHTML(a.id, last) + "</div>" +
+        "<div>" + renderActionCell("pelican", a) + "</div>" +
+      "</div>" + historyHTML + "</div>";
   }
 
   function renderPelicanTab() {
     var vis = visibleAccounts();
     var targets = batchTargets("pelican");
     var selCount = state.selected.pelican.size;
-    $("pelican-batch-label").textContent = selCount > 0 ? "测试所选 (" + targets.length + ")" : "测试全部 (" + targets.length + ")";
+    $("pelican-batch-label").textContent = state.busyAction ? "提交中…" : (selCount > 0 ? "测试所选 (" + targets.length + ")" : "测试全部 (" + targets.length + ")");
     $("pelican-run-batch").disabled = !state.runtimeHealthy || state.busyAction || targets.length === 0;
     $("pelican-clear-tab").disabled = !state.runtimeHealthy || state.busyAction || !state.accounts.some(function (a) { return (a.pelicans || []).length > 0; });
 
@@ -774,52 +968,9 @@
     $("pelican-select-all").disabled = runnableVis.length === 0;
 
     var container = $("pelican-rows");
-    if (vis.length === 0) {
-      container.innerHTML = '<div class="empty">' + esc(emptyAccountsMessage()) + "</div>";
-      return;
+    if (renderKeyedList(container, vis, renderPelicanRowHTML, emptyAccountsMessage())) {
+      hydratePelicanStages(container);
     }
-
-    container.innerHTML = vis.map(function (a) {
-      var recs = a.pelicans || [];
-      var last = recs.length ? recs[recs.length - 1] : null;
-      var latestHTML = last
-        ? '<div class="latest-top">' + pelicanVerdictHTML(last) +
-            metricHTML("astroid", "模型", modelDisplay(last.model, last.effort)) +
-            metricHTML("layers", "版本", last.variant === "all-in-one" ? "多合一版" : "原版") + "</div>" +
-          '<div class="metrics">' + usageMetricsHTML(last) + "</div>" +
-          (last.error ? '<div style="color:var(--danger-ink);font-size:11.5px;margin-top:3px;">' + esc(last.error) + "</div>" : "")
-        : '<span class="none">尚未测试</span>';
-
-      var isOpen = state.expanded.pelican.has(a.id);
-      var historyHTML = "";
-      if (isOpen) {
-        var cards = recs.slice().reverse().map(function (r) {
-          return '<article class="history-card">' +
-            '<div class="history-card-head"><div class="result-meta">' +
-              metricHTML("calendar", "时间", fmtTime(r.time)) +
-              metricHTML("astroid", "模型", modelDisplay(r.model, r.effort)) +
-              metricHTML("layers", "版本", r.variant === "all-in-one" ? "多合一版" : "原版") +
-            '</div><div class="metrics">' + usageMetricsHTML(r) + "</div></div>" +
-            '<div class="history-card-body">' +
-              (r.error ? '<div>' + pelicanVerdictHTML(r) + '<p style="color:var(--danger-ink);font-size:12px;margin:6px 0 0;">' + esc(r.error) + "</p></div>" : pelicanPreviewBoxHTML(a.id, r)) +
-            "</div></article>";
-        }).join("");
-        historyHTML = '<div class="history-panel"><div class="history-title">画鹈鹕历史作品集（点击缩略图放大播放动画）</div>' +
-          '<div class="result-history">' + (cards || '<div class="none">暂无记录</div>') + "</div></div>";
-      }
-
-      return '<div class="row ' + (isOpen ? "open" : "") + '">' +
-        '<div class="list-row row-main pelican-grid" data-row-acct="' + esc(a.id) + '" data-row-test="pelican">' +
-          '<label class="select-cell"><input type="checkbox" data-select-acct="' + esc(a.id) + '" data-select-test="pelican" ' +
-            (state.selected.pelican.has(a.id) ? "checked " : "") + (isAccountRunnable(a) ? "" : "disabled") + "></label>" +
-          renderAccountCell(a, isOpen) +
-          '<div class="latest">' + latestHTML + "</div>" +
-          "<div>" + pelicanPreviewBoxHTML(a.id, last) + "</div>" +
-          "<div>" + renderActionCell("pelican", a) + "</div>" +
-        "</div>" + historyHTML + "</div>";
-    }).join("");
-
-    hydratePelicanStages(container);
   }
 
   function openPelicanModal(acctID, recID) {
@@ -948,6 +1099,9 @@
 
   // ==================== 状态同步与指令下发 ====================
   function emptyAccountsMessage() {
+    if (!state.statusLoaded) {
+      return "正在加载账号与评测记录…";
+    }
     if (!state.runtimeHealthy) {
       return "插件进程未启动：请先在 Sub2API 插件管理页面启用本插件，启用后此处会自动展示全部 OpenAI OAuth 账号。";
     }
@@ -970,43 +1124,83 @@
       showFlash("warning", "请先在插件管理卡片点击「启用」启动插件进程后再执行评测。");
       return Promise.resolve();
     }
-    state.busyAction = true;
-    renderAll();
 
-    var action = Object.assign({
-      id: nextActionID(actionPayload.type || "cmd"),
-      issued_at_ms: Date.now()
-    }, actionPayload);
-    var fullCfg = Object.assign(collectBaseConfigFromSaved(), { action: action });
+    var fullCfg;
+    try {
+      state.busyAction = true;
+      renderVisible();
+      var action = Object.assign({
+        id: nextActionID(actionPayload.type || "cmd"),
+        issued_at_ms: Date.now()
+      }, actionPayload);
+      fullCfg = Object.assign(collectBaseConfigFromSaved(), { action: action });
+    } catch (syncErr) {
+      state.busyAction = false;
+      renderVisible();
+      showFlash("error", "构造操作指令失败：" + (syncErr && syncErr.message ? syncErr.message : String(syncErr)));
+      return Promise.resolve();
+    }
 
-    return bridge.saveConfig(fullCfg, 60000)
+    return bridge.saveConfig(fullCfg, BRIDGE_TIMEOUT_MS)
       .then(function (normalized) {
         if (normalized) {
           state.savedConfig = Object.assign({}, state.savedConfig, normalized);
         }
-        return refreshStatus();
+        state.busyAction = false;
+        renderVisible();
+        return refreshStatus({ force: true }).then(function () {
+          // 异步冷启动补拉账号或防抖快照合并时，短延迟再拉一次以确保界面立刻看到任务状态。
+          if (!anyAccountRunning() && actionPayload.type && actionPayload.type.indexOf("run_") === 0) {
+            window.setTimeout(function () { refreshStatus(); }, 450);
+          }
+        });
       })
       .catch(function (err) {
+        state.busyAction = false;
+        renderVisible();
         if (window.Sub2ApiPluginBridge && err instanceof window.Sub2ApiPluginBridge.BridgeTimeoutError) {
-          showFlash("warning", "等待宿主二次验证响应超时，正在重新同步最新运行状态…");
-          return refreshStatus();
+          showFlash("warning", "等待宿主响应超时（若正在完成二次验证，请完成后点击右上角刷新同步最新状态）。");
+          loadSavedConfig();
+          return refreshStatus({ force: true });
         }
         showFlash("error", "操作提交失败：" + (err && err.message ? err.message : String(err)));
-      })
-      .finally(function () {
-        state.busyAction = false;
-        renderAll();
       });
   }
 
-  function refreshStatus() {
-    return bridge.status()
+  var pollTimer = 0;
+  var statusSeq = 0;
+  var statusInFlight = null;
+
+  function anyAccountRunning() {
+    return state.accounts.some(function (a) { return Boolean(a.running); });
+  }
+
+  function refreshStatus(options) {
+    options = options || {};
+    var isManual = Boolean(options.manual);
+    var isForce = Boolean(options.force) || isManual;
+
+    if (statusInFlight && !isForce) {
+      return statusInFlight;
+    }
+
+    window.clearTimeout(pollTimer);
+    var seq = ++statusSeq;
+    if (isManual) {
+      state.manualRefreshing = true;
+      renderHeaderAndGlobalControls();
+    }
+
+    var req = bridge.status()
       .then(function (res) {
+        if (seq !== statusSeq) return;
+        state.statusLoaded = true;
         state.runtimeHealthy = Boolean(res && res.healthy);
         state.runtimeMessage = (res && res.message) || "";
         var detail = bridge.parseStatusJSON(res && res.status_json);
         if (detail) {
           state.statusData = detail;
+          state.serverRefreshing = Boolean(detail.refreshing);
           state.accounts = Array.isArray(detail.accounts) ? detail.accounts : [];
           if (Array.isArray(detail.models) && detail.models.length > 0) {
             state.models = detail.models;
@@ -1032,6 +1226,7 @@
           }
         } else {
           state.statusData = null;
+          state.serverRefreshing = false;
           state.accounts = [];
         }
 
@@ -1046,27 +1241,35 @@
         syncModelDropdowns();
         syncPlanFilterOptions();
         syncPelicanVariantSelect();
-        renderAll();
+        renderVisible();
         scheduleNextPoll();
       })
       .catch(function (err) {
+        if (seq !== statusSeq) return;
+        state.statusLoaded = true;
         state.runtimeHealthy = false;
+        state.serverRefreshing = false;
         state.runtimeMessage = err && err.message ? err.message : "状态查询失败";
-        renderAll();
+        renderVisible();
         scheduleNextPoll();
+      })
+      .finally(function () {
+        if (statusInFlight === req) statusInFlight = null;
+        if (isManual) {
+          state.manualRefreshing = false;
+          renderHeaderAndGlobalControls();
+        }
       });
-  }
 
-  var pollTimer = 0;
-  function anyAccountRunning() {
-    return state.accounts.some(function (a) { return Boolean(a.running); });
+    statusInFlight = req;
+    return req;
   }
 
   function scheduleNextPoll() {
     window.clearTimeout(pollTimer);
-    var delay = anyAccountRunning() ? 1500 : 10000;
+    var delay = (anyAccountRunning() || state.serverRefreshing) ? 1500 : 10000;
     pollTimer = window.setTimeout(function () {
-      if (document.visibilityState === "visible" && !state.busyAction) {
+      if (document.visibilityState === "visible") {
         refreshStatus();
       } else {
         scheduleNextPoll();
@@ -1088,12 +1291,30 @@
 
   function renderHeaderAndGlobalControls() {
     var pill = $("runtime-pill");
-    if (state.runtimeHealthy) {
-      var runningCount = state.accounts.filter(function (a) { return Boolean(a.running); }).length;
+    if (!state.statusLoaded) {
+      pill.className = "verdict";
+      pill.innerHTML = icon("loader-circle", "spin") + "加载中…";
+      $("inactive-banner").hidden = true;
+    } else if (state.runtimeHealthy) {
+      var runningCount = 0;
+      var queuedCount = 0;
+      state.accounts.forEach(function (a) {
+        if (a.running) {
+          runningCount++;
+          if (a.running.queued) queuedCount++;
+        }
+      });
       pill.className = "verdict ok";
-      pill.innerHTML = runningCount > 0
-        ? icon("loader-circle", "spin") + "评测中 (" + runningCount + ")"
-        : icon("circle-check") + "运行中";
+      if (runningCount > 0) {
+        var activeCount = runningCount - queuedCount;
+        pill.innerHTML = icon("loader-circle", "spin") + (queuedCount > 0
+          ? "评测中 (" + activeCount + " 运行 / " + queuedCount + " 排队)"
+          : "评测中 (" + runningCount + ")");
+      } else if (state.serverRefreshing) {
+        pill.innerHTML = icon("loader-circle", "spin") + "同步中…";
+      } else {
+        pill.innerHTML = icon("circle-check") + "运行中";
+      }
       $("inactive-banner").hidden = true;
     } else {
       pill.className = "verdict warn";
@@ -1109,16 +1330,39 @@
       return (a.candies && a.candies.length) || (a.fingerprints && a.fingerprints.length) || (a.pelicans && a.pelicans.length);
     });
     $("btn-clear-all").disabled = !state.runtimeHealthy || state.busyAction || !hasAnyRecord;
-    $("btn-refresh").disabled = state.busyAction;
+
+    // 顶部刷新按钮始终走只读 bridge.status()，不因 busyAction 锁死。
+    var refreshBtn = $("btn-refresh");
+    refreshBtn.disabled = state.manualRefreshing;
+    refreshBtn.setAttribute("aria-busy", String(state.manualRefreshing));
+
+    var syncBtn = $("btn-sync-accounts");
+    if (syncBtn) {
+      var syncing = state.serverRefreshing;
+      syncBtn.disabled = !state.runtimeHealthy || state.busyAction || syncing;
+      syncBtn.setAttribute("aria-busy", String(syncing));
+      syncBtn.querySelector("span:last-child").textContent = syncing ? "同步中…" : "同步账号/模型";
+    }
   }
 
-  function renderAll() {
+  // 仅渲染当前可见标签页，隐藏标签页在切换时即时渲染，彻底消除轮询期多标签页与隐藏 Shadow DOM 的无效重绘。
+  function renderVisible() {
     renderHeaderAndGlobalControls();
-    renderCandyTab();
-    renderFingerprintTab();
-    renderPelicanTab();
-    renderRuntimeStats();
-    bridge.resize(880);
+    switch (state.activeTab) {
+      case "candy":
+        renderCandyTab();
+        break;
+      case "fingerprint":
+        renderFingerprintTab();
+        break;
+      case "pelican":
+        renderPelicanTab();
+        break;
+      case "settings":
+        renderRuntimeStats();
+        break;
+    }
+    ensureResize(880);
   }
 
   function switchTab(tabName) {
@@ -1130,7 +1374,7 @@
     });
     $("filter-bar").hidden = tabName === "settings";
     hideTip();
-    bridge.resize(880);
+    renderVisible();
   }
 
   // ==================== 悬浮提示 (Tooltip & Candy Rich Tip) ====================
@@ -1181,13 +1425,18 @@
       $("btn-mask").innerHTML = icon(state.masked ? "eye" : "eye-off");
     });
 
+    // 顶部刷新：直接读取只读状态快照（免二次验证、不写库、不卡顿）
     $("btn-refresh").addEventListener("click", function () {
-      if (!state.runtimeHealthy) {
-        refreshStatus();
-        return;
-      }
-      sendAction({ type: "refresh_accounts" });
+      refreshStatus({ manual: true });
     });
+
+    // 主动触发宿主账号全量同步与上游模型目录探测
+    var syncBtn = $("btn-sync-accounts");
+    if (syncBtn) {
+      syncBtn.addEventListener("click", function () {
+        sendAction({ type: "refresh_accounts" });
+      });
+    }
 
     $("btn-stop-all").addEventListener("click", function () {
       sendAction({ type: "cancel_runs", all: true });
@@ -1195,12 +1444,12 @@
 
     $("filter-schedulable-only").addEventListener("change", function (e) {
       state.schedulableOnly = e.target.checked;
-      renderAll();
+      renderVisible();
     });
 
     $("filter-plan").addEventListener("change", function (e) {
       state.planFilter = e.target.value;
-      renderAll();
+      renderVisible();
     });
 
     $("custom-model-quick").addEventListener("keydown", function (e) {
@@ -1214,7 +1463,7 @@
       if (state.activeTab === "candy") $("candy-model").value = val;
       if (state.activeTab === "pelican") $("pelican-model").value = val;
       if (state.activeTab === "fingerprint" && !/[()]/.test(val)) $("fingerprint-model").value = val;
-      renderAll();
+      renderVisible();
       showFlash("success", "已添加临时测试模型 " + val + "（如需长期保留可在「传输与设置」中保存）");
     });
 
@@ -1255,7 +1504,7 @@
           if (e.target.checked && isAccountRunnable(a)) state.selected[t].add(a.id);
           else state.selected[t].delete(a.id);
         });
-        renderAll();
+        renderVisible();
       });
     });
 
@@ -1264,41 +1513,38 @@
     $("candy-effort").addEventListener("change", renderCandyTab);
     $("candy-toolbar").addEventListener("submit", function (e) {
       e.preventDefault();
-      var ids = batchTargets("candy").map(function (a) { return a.id; });
-      if (!ids.length) return;
-      sendAction({
+      var target = buildBatchTargetPayload("candy");
+      if (!target) return;
+      sendAction(Object.assign({
         type: "run_candy",
-        account_ids: ids,
         model: $("candy-model").value,
         effort: $("candy-effort").value,
         runs: Math.min(10, Math.max(1, parseInt($("candy-runs").value, 10) || 1))
-      });
+      }, target));
     });
 
     $("fingerprint-toolbar").addEventListener("submit", function (e) {
       e.preventDefault();
-      var ids = batchTargets("fingerprint").map(function (a) { return a.id; });
-      if (!ids.length) return;
-      sendAction({
+      var target = buildBatchTargetPayload("fingerprint");
+      if (!target) return;
+      sendAction(Object.assign({
         type: "run_fingerprint",
-        account_ids: ids,
         model: $("fingerprint-model").value,
         concurrency: Math.min(3, Math.max(1, parseInt($("fingerprint-concurrency").value, 10) || 3))
-      });
+      }, target));
     });
 
     $("pelican-variant").addEventListener("change", updatePelicanPromptText);
     $("pelican-toolbar").addEventListener("submit", function (e) {
       e.preventDefault();
-      var ids = batchTargets("pelican").map(function (a) { return a.id; });
-      if (!ids.length) return;
-      sendAction({
+      var target = buildBatchTargetPayload("pelican");
+      if (!target) return;
+      sendAction(Object.assign({
         type: "run_pelican",
-        account_ids: ids,
         model: $("pelican-model").value,
         effort: $("pelican-effort").value,
         variant: $("pelican-variant").value
-      });
+      }, target));
     });
 
     // 列表委托事件（单账号测试、取消、展开历史、查看详情、勾选）
@@ -1309,7 +1555,7 @@
       var test = cb.getAttribute("data-select-test");
       if (cb.checked) state.selected[test].add(id);
       else state.selected[test].delete(id);
-      renderAll();
+      renderVisible();
     });
 
     document.addEventListener("click", function (e) {
@@ -1381,7 +1627,7 @@
         var rTest = rowMain.getAttribute("data-row-test");
         if (state.expanded[rTest].has(rAcct)) state.expanded[rTest].delete(rAcct);
         else state.expanded[rTest].add(rAcct);
-        renderAll();
+        renderVisible();
       }
     });
 
@@ -1415,11 +1661,11 @@
       saveSettingsOnly().then(function (ok) {
         if (!ok) return;
         showSettingsMsg("", "正在执行出站连通性测试…");
-        return bridge.testConfig(45000).then(function (res) {
+        return bridge.testConfig(BRIDGE_TIMEOUT_MS).then(function (res) {
           var txt = (res.success ? "连通正常：" : "连通失败：") + (res.message || "");
           showSettingsMsg(res.success ? "success" : "error", txt);
           bridge.notify(res.success ? "success" : "error", txt);
-          return refreshStatus();
+          return refreshStatus({ force: true });
         });
       }).catch(function (err) {
         showSettingsMsg("error", "测试失败：" + (err && err.message ? err.message : String(err)));
@@ -1427,6 +1673,13 @@
     });
     $("btn-reload-config").addEventListener("click", function () {
       loadSavedConfig();
+    });
+
+    // 页面从后台切回可见时立刻同步一次状态
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible") {
+        refreshStatus();
+      }
     });
 
     // Tooltip 悬停
@@ -1452,20 +1705,26 @@
       return Promise.resolve(false);
     }
     state.busyAction = true;
+    renderHeaderAndGlobalControls();
     showSettingsMsg("", "正在保存并应用配置…");
-    return bridge.saveConfig(cfg, 60000)
+    return bridge.saveConfig(cfg, BRIDGE_TIMEOUT_MS)
       .then(function (normalized) {
         fillConfigForm(normalized || cfg);
         showSettingsMsg("success", "配置已保存并生效。");
         return true;
       })
       .catch(function (err) {
+        if (window.Sub2ApiPluginBridge && err instanceof window.Sub2ApiPluginBridge.BridgeTimeoutError) {
+          showSettingsMsg("error", "保存结果未在限时内返回（可能在等待二次验证），已重新读取当前配置以核对。");
+          loadSavedConfig();
+          return false;
+        }
         showSettingsMsg("error", "保存失败：" + (err && err.message ? err.message : String(err)));
         return false;
       })
       .finally(function () {
         state.busyAction = false;
-        renderAll();
+        renderVisible();
       });
   }
 
@@ -1512,9 +1771,9 @@
   syncPelicanVariantSelect();
   bindEvents();
 
+  // 立即通知宿主隐藏加载遮罩，并并行拉取配置与运行状态（不再串行阻塞）。
   bridge.ready();
-  bridge.resize(880);
-  loadSavedConfig().finally(function () {
-    refreshStatus();
-  });
+  ensureResize(880);
+  loadSavedConfig();
+  refreshStatus({ force: true });
 })();

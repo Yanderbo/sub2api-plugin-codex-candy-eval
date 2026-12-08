@@ -122,6 +122,9 @@ func (p *Plugin) askCodex(
 }
 
 func (p *Plugin) executeCodexModel(ctx context.Context, acct AccountMeta, body codexRequest, turnHeaders http.Header) (modelResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return modelResponse{}, context.Cause(ctx)
+	}
 	cfg, pool, host := p.current()
 	if host == nil {
 		return modelResponse{}, errors.New("宿主未启用 HostServices v2，无法获取账号凭据")
@@ -130,10 +133,13 @@ func (p *Plugin) executeCodexModel(ctx context.Context, acct AccountMeta, body c
 		return modelResponse{}, errors.New("插件传输池尚未初始化")
 	}
 
-	idCtx, cancelID := context.WithTimeout(ctx, 15*time.Second)
+	idCtx, cancelID := context.WithTimeout(ctx, 12*time.Second)
 	identity, err := host.Accounts().ResolveIdentity(idCtx, acct.NumericID)
 	cancelID()
 	if err != nil {
+		if ctx.Err() != nil {
+			return modelResponse{}, context.Cause(ctx)
+		}
 		return modelResponse{}, fmt.Errorf("解析账号出站凭据失败：%s", transport.SanitizeMessage(err.Error()))
 	}
 	if identity == nil || strings.TrimSpace(identity.Token) == "" {
@@ -458,11 +464,15 @@ func fetchAccountCodexModels(
 	}
 	q := parsed.Query()
 	if q.Get("client_version") == "" {
-		q.Set("client_version", codexClientVersion)
+		ver := strings.TrimSpace(identity.Headers.Get("Version"))
+		if ver == "" {
+			ver = codexClientVersion
+		}
+		q.Set("client_version", ver)
 	}
 	parsed.RawQuery = q.Encode()
 
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
@@ -470,6 +480,10 @@ func fetchAccountCodexModels(
 	}
 	req.Header.Set("Accept", "application/json")
 	for k, vals := range identity.Headers {
+		if len(vals) == 0 {
+			continue
+		}
+		req.Header.Del(k)
 		for _, v := range vals {
 			req.Header.Add(k, v)
 		}

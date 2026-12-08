@@ -71,6 +71,19 @@ func (r FingerprintRecord) compactForStore() FingerprintRecord {
 	return out
 }
 
+// summary 去除较重的采样原文与完整候选排行，仅保留归因结论与核心元数据，供快照预算紧张时降级内联。
+func (r FingerprintRecord) summary() FingerprintRecord {
+	out := r
+	out.Samples = nil
+	if out.Attribution != nil {
+		attr := *out.Attribution
+		attr.Results = nil
+		attr.Diagnostics = nil
+		out.Attribution = &attr
+	}
+	return out
+}
+
 func (p *Plugin) startFingerprintAction(cmd *ActionCommand) ActionResult {
 	concurrency := cmd.Concurrency
 	if concurrency <= 0 || concurrency > fingerprint.ChallengeCount {
@@ -124,52 +137,62 @@ func (p *Plugin) runFingerprintForAccount(ctx context.Context, acct AccountMeta,
 
 	var collected [fingerprint.ChallengeCount]collectedSample
 	var wg sync.WaitGroup
+	runOneChallenge := func(idx int) {
+		select {
+		case p.fpSlots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		defer func() { <-p.fpSlots }()
+
+		if prog.IsQueued() {
+			prog.SetQueued(false)
+			p.scheduleSnapshotRebuild()
+		}
+
+		c := challenges[idx]
+		empty := fingerprint.Prepare("", c.ExpectedCount)
+		reply := empty
+		out, attempts, err := p.askCodex(ctx, acct, model, "", c.Instructions, c.Prompt, challengeTimeout, func(answer string) error {
+			if len(answer) > fingerprintMaxText {
+				reply = empty
+				return errors.New("回答过长")
+			}
+			reply = fingerprint.Prepare(answer, c.ExpectedCount)
+			if !reply.Valid() {
+				return errors.New("有效数字不足")
+			}
+			return nil
+		})
+
+		sample := FingerprintSample{
+			Challenge: c,
+			Attempts:  attempts,
+			Text:      truncate(reply.Text, 2400),
+			Parsed:    reply.Count(),
+			Valid:     reply.Valid(),
+		}
+		if err != nil {
+			sample.Error = truncate(err.Error(), 500)
+		}
+		done := !errors.Is(err, context.Canceled)
+		collected[idx] = collectedSample{
+			sample:   sample,
+			reply:    reply,
+			usage:    out.Usage,
+			finished: done,
+		}
+		if done {
+			p.advanceProgress(prog)
+		}
+	}
+
 	for range concurrency {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				select {
-				case p.fpSlots <- struct{}{}:
-				case <-ctx.Done():
-					return
-				}
-				c := challenges[idx]
-				empty := fingerprint.Prepare("", c.ExpectedCount)
-				reply := empty
-				out, attempts, err := p.askCodex(ctx, acct, model, "", c.Instructions, c.Prompt, challengeTimeout, func(answer string) error {
-					if len(answer) > fingerprintMaxText {
-						reply = empty
-						return errors.New("回答过长")
-					}
-					reply = fingerprint.Prepare(answer, c.ExpectedCount)
-					if !reply.Valid() {
-						return errors.New("有效数字不足")
-					}
-					return nil
-				})
-				<-p.fpSlots
-
-				sample := FingerprintSample{
-					Challenge: c,
-					Attempts:  attempts,
-					Text:      truncate(reply.Text, 2400),
-					Parsed:    reply.Count(),
-					Valid:     reply.Valid(),
-				}
-				if err != nil {
-					sample.Error = truncate(err.Error(), 500)
-				}
-				done := !errors.Is(err, context.Canceled)
-				collected[idx] = collectedSample{
-					sample:   sample,
-					reply:    reply,
-					usage:    out.Usage,
-					finished: done,
-				}
-				if done {
-					p.advanceProgress(prog)
-				}
+				runOneChallenge(idx)
 			}
 		}()
 	}
