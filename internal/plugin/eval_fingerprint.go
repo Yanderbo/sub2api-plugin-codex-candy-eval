@@ -19,7 +19,7 @@ const (
 
 var FingerprintAliases = map[string]string{
 	"gpt-6.1-sol":    "gpt-6-astra",
-	"deepseek-flash": "deepseek-v4.1-flash-1017",
+	"deepseek-flash": "deepseek-v4.1-flash-1214",
 }
 
 // FingerprintModelID 归一化待比对的模型标识，处理常见网关别名。
@@ -45,6 +45,7 @@ type FingerprintSample struct {
 
 type FingerprintRecord struct {
 	BaseRecord
+	Effort           string                   `json:"effort,omitempty"`
 	DetectorRevision string                   `json:"detector_revision"`
 	Concurrency      int                      `json:"concurrency,omitempty"`
 	Samples          []FingerprintSample      `json:"samples,omitempty"`
@@ -93,20 +94,22 @@ func (p *Plugin) startFingerprintAction(cmd *ActionCommand) ActionResult {
 		func(accountID string) {
 			rec := FingerprintRecord{
 				BaseRecord:       newSkippedRecord(cmd.Model),
+				Effort:           cmd.Effort,
 				DetectorRevision: fingerprint.Revision,
 			}
 			p.appendFingerprintRecord(accountID, rec)
 		},
 		func(ctx context.Context, acct AccountMeta, prog *RunProgress) {
-			p.runFingerprintForAccount(ctx, acct, cmd.Model, concurrency, prog)
+			p.runFingerprintForAccount(ctx, acct, cmd.Model, cmd.Effort, concurrency, prog)
 		},
 	)
 }
 
-func (p *Plugin) runFingerprintForAccount(ctx context.Context, acct AccountMeta, model string, concurrency int, prog *RunProgress) {
+func (p *Plugin) runFingerprintForAccount(ctx context.Context, acct AccountMeta, model, effort string, concurrency int, prog *RunProgress) {
 	started := time.Now()
 	rec := FingerprintRecord{
 		BaseRecord:       newBaseRecord(model, started),
+		Effort:           effort,
 		DetectorRevision: fingerprint.Revision,
 		Concurrency:      concurrency,
 	}
@@ -153,7 +156,7 @@ func (p *Plugin) runFingerprintForAccount(ctx context.Context, acct AccountMeta,
 		c := challenges[idx]
 		empty := fingerprint.Prepare("", c.ExpectedCount)
 		reply := empty
-		out, attempts, err := p.askCodex(ctx, acct, model, "", c.Instructions, c.Prompt, challengeTimeout, func(answer string) error {
+		out, attempts, err := p.askCodex(ctx, acct, model, effort, c.Instructions, c.Prompt, challengeTimeout, func(answer string) error {
 			if len(answer) > fingerprintMaxText {
 				reply = empty
 				return errors.New("回答过长")

@@ -413,6 +413,7 @@ func extractModelAnswer(out sseResponseBody, deltaFallback string) (modelRespons
 
 // BuiltinCodexModels 是开箱即用的常用 Codex / GPT 评测模型清单（当上游模型清单尚未拉取时兜底，且始终与动态拉取结果合并）。
 var BuiltinCodexModels = []string{
+	"gpt-6.3-astra",
 	"gpt-6.2-astra",
 	"gpt-6.2-sol",
 	"gpt-6.1-sol",

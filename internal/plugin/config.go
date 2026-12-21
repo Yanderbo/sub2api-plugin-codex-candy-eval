@@ -226,6 +226,9 @@ func validateAction(a *ActionCommand) error {
 		if !validModelName(a.Model, false) {
 			return errors.New("请选择不含推理强度括号后缀的模型进行指纹检测")
 		}
+		if !slices.Contains(validEfforts, a.Effort) {
+			return fmt.Errorf("不支持的推理强度 %q", a.Effort)
+		}
 		if a.Concurrency == 0 {
 			a.Concurrency = fingerprint.ChallengeCount
 		}

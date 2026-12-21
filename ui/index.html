@@ -134,20 +134,24 @@
     <!-- 2. 指纹检测面板 -->
     <section id="panel-fingerprint" class="tab-panel" role="tabpanel" aria-labelledby="tab-fingerprint" hidden>
       <div class="panel-intro">
-        <p>从参考库的 36 道整数序列挑战中随机抽取 3 道，提取数值分布、块转移与位置勒让德特征，比对参考库模型指纹并给出归因概率（基于 LM Fingerpoint Detector）。</p>
+        <p>基于 <a href="https://lm.ikale.io/" target="_blank" rel="noopener">Dubias (Ikaleio/dubias sdk v0.4.0)</a> 离线参考快照（84 个模型，2026-12-18）：每次使用 11 种语言的随机模板动态生成 3 道 292–332 整数序列挑战，结合 Top-4 Shortlist 二次重排输出模型归因概率。</p>
         <details class="problem">
           <summary><span data-icon="chevron-right" data-class="chev"></span>查看数字指纹归因原理</summary>
           <div class="problem-body principle-body">
-            <p>不同大模型在生成数百个 1–355 区间整数时，偏好的数值分布、区间密度、末位数字与相邻步长具有稳定的统计指纹。插件每次随机抽取 3 道挑战题并行采样，与内置的 60+ 模型参考库进行 LDA + 最近邻 + 位置序列联合评分。</p>
-            <p>当三条回答均满足有效数字阈值时计算 Softmax 归因概率；如测试 <code>gpt-6.1-sol</code> 命中 <code>gpt-6-astra/6.1-sol</code> 视为与测试模型一致。归因概率仅在参考库候选模型间分配，用于辅助核验上游真实模型身份。</p>
+            <p>不同大模型在生成约三百个 1–355 区间整数时，数值分布、块转移、位置勒让德核与跨题序列转移统计具有稳定的模型指纹。插件按 11 语言模板动态生成 3 道独立挑战并行采样，先与 84 个参考库模型做 LDA + 最近邻 + 位置联合初排，再对 Top-4 候选执行 Shortlist 局部核重排。</p>
+            <p>当三条回答均满足有效数字阈值时计算温度校准（TransitionTau）闭集 Softmax 概率；<code>gpt-6.1-sol</code> 命中 <code>gpt-6-astra/6.1-sol</code>、<code>deepseek-flash</code> 命中 <code>deepseek-v4.1-flash-1214</code> 均视为与测试模型一致。可按需选择推理强度（如 <code>low</code> / <code>xhigh</code> / <code>max</code>）以贴近对应档位参考样本。</p>
           </div>
         </details>
       </div>
 
-      <form id="fingerprint-toolbar" class="card toolbar toolbar-3">
+      <form id="fingerprint-toolbar" class="card toolbar toolbar-4">
         <label class="field">
           <span class="field-label">测试模型（不含强度后缀）</span>
           <span class="native-select"><select id="fingerprint-model"></select></span>
+        </label>
+        <label class="field">
+          <span class="field-label">推理强度</span>
+          <span class="native-select"><select id="fingerprint-effort"></select></span>
         </label>
         <label class="field">
           <span class="field-label">每账号并发</span>
@@ -277,7 +281,7 @@
 
             <label class="field">
               <span class="field-label">自定义补充模型列表（每行或逗号分隔一个模型 ID，会合并到下拉框中）</span>
-              <textarea name="custom_models" rows="2" class="mono" placeholder="gpt-6.2-astra, gpt-6.1-sol, gpt-5.4"></textarea>
+              <textarea name="custom_models" rows="2" class="mono" placeholder="gpt-6.3-astra, gpt-6.2-astra, gpt-6.1-sol, gpt-5.4"></textarea>
             </label>
 
             <label class="field">

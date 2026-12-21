@@ -8,8 +8,8 @@
    - 使用完整的 Codex CLI 会话上下文（约 1.4 万输入 Token）请求经典抽屉原理糖果应用题，独立答出 **`21`** 判定为正常，快速筛查账号降智或推理截断。
    - 支持单账号/批量勾选测试、推理强度（`none` / `low` / `medium` / `high` / `xhigh` / `max`）与每账号多轮测试（`1–10` 次），按模型与强度统计正确率，内嵌 Markdown + LaTeX (Temml) 渲染完整解题过程。
 2. **模型数字指纹检测（Model Fingerprinting）**：
-   - 内置 [LM Fingerpoint Detector](https://github.com/Ikaleio/lm-detector) 的 36 道整数序列挑战与 60+ 模型参考指纹库（MIT）。
-   - 每次随机抽取 3 道挑战并行采样，提取数值分布、块转移与位置勒让德特征，输出候选模型排行、模型家族、Softmax 归因概率以及与所选模型的一致性判定（自动处理如 `gpt-6.1-sol` ↔ `gpt-6-astra/6.1-sol` 别名映射）。
+   - 离线内嵌 [Dubias (Ikaleio/dubias)](https://github.com/Ikaleio/dubias)（`sdk/go` v0.4.0，参考库 `2026-12-18`）的 11 语言动态随机挑战生成器（期望 292–332 个整数）与 **84 模型**参考指纹库（MIT，支持 `gpt-6.3-astra`、`gpt-6.2-astra`、`gemini-helium`、`deepseek-v4.1-flash-1214` 等，采用 gzip 嵌入与 `sync.Once` 惰性解压）。
+   - 每次生成 3 道随机挑战并行采样（支持按需指定推理强度），先进行 LDA + 最近邻 + 位置勒让德特征联合初排，再执行 **Top-4 候选 Shortlist 二次重排**（含跨题序列转移特征与 TransitionTau 校准），输出归因概率与一致度判定（自动映射 `gpt-6.1-sol` ↔ `gpt-6-astra/6.1-sol`、`deepseek-flash` ↔ `deepseek-v4.1-flash-1214`）。
 3. **画鹈鹕测试（Pelican Drawing）**：
    - **原版**：让模型生成用 SVG 绘制鹈鹕骑自行车 2D 动画的 HTML 页面。
    - **多合一版**：让模型绘制鹈鹕在孙悟空驾驶的大型飞机机翼上骑车、翅膀托着秦始皇骑北极熊打螺丝并喊出糖果题答案的精细 SVG。
@@ -87,13 +87,13 @@ make keygen all
 sub2api-plugin-codex-candy-eval/
 ├── cmd/plugin/main.go             # 插件 gRPC 进程入口
 ├── internal/
-│   ├── fingerprint/               # LM Fingerpoint Detector 特征提取、排序与参考库
+│   ├── fingerprint/               # Dubias (sdk/go v0.4.0) 特征提取、Shortlist 重排与离线参考库
 │   └── plugin/
 │       ├── accounts.go            # HostServices v2 账号目录映射与 JWT 展示标签提取
 │       ├── codex.go               # Codex CLI 0.163.0 完整上下文请求构造
 │       ├── config.go              # 严格配置校验与幂等 UI 动作指令编解码
 │       ├── eval_candy.go          # 糖果题评测与独立数字 21 判定
-│       ├── eval_fingerprint.go    # 3/36 随机数字挑战并发采集与指纹归因
+│       ├── eval_fingerprint.go    # 多语言数字挑战并发采集与 Dubias 指纹归因
 │       ├── eval_pelican.go        # 画鹈鹕双版本提示词与 HTML/SVG 代码块提取
 │       ├── plugin.go              # TransportPlugin 实现、无锁状态快照与后台同步
 │       ├── plugin_test.go         # 契约一致性测试与端到端评测/KV 恢复测试
@@ -115,5 +115,5 @@ sub2api-plugin-codex-candy-eval/
 ## 致谢
 
 - [haowang02/cpa-plugin-codex-candy-eval](https://github.com/haowang02/cpa-plugin-codex-candy-eval)（MIT）
-- [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector)（MIT）
+- [Ikaleio/dubias](https://github.com/Ikaleio/dubias)（原 `lm-detector`，MIT）
 - [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) & [feeeei/sub2api-plugin-framework](https://github.com/feeeei/sub2api-plugin-framework)

@@ -60,11 +60,15 @@ func TestConfigValidationAndStandalone21(t *testing.T) {
 		`{"unknown_field":true}`,
 		`{"action":{"id":"cmd-1","type":"run_candy","model":"gpt-5.4"}}`, // missing account_ids / all
 		`{"action":{"id":"cmd-2","type":"run_fingerprint","all":true,"model":"gpt-5.4(high)"}}`,
+		`{"action":{"id":"cmd-3","type":"run_fingerprint","all":true,"model":"gpt-6.3-astra","effort":"invalid"}}`,
 	}
 	for _, raw := range rejected {
 		if _, err := Codec.Decode([]byte(raw)); err == nil {
 			t.Errorf("expected config %s to fail validation", raw)
 		}
+	}
+	if _, err := Codec.Decode([]byte(`{"action":{"id":"cmd-fp-ok","type":"run_fingerprint","all":true,"model":"gpt-6.3-astra","effort":"xhigh"}}`)); err != nil {
+		t.Errorf("expected run_fingerprint with explicit effort=xhigh to succeed: %v", err)
 	}
 }
 
@@ -109,6 +113,7 @@ func TestEndToEndEvaluationsAndKVPersistence(t *testing.T) {
 	t.Cleanup(func() { retryDelay = origRetry })
 
 	var fpCallIdx atomic.Int32
+	var fpSeenEffort atomic.Value
 	// 生成一条满足 ModelLike（自相关显著为负）的 1..355 伪模型序列供指纹流水线端到端验证。
 	modelLikeSeq := func() string {
 		vals := make([]string, 200)
@@ -147,6 +152,13 @@ func TestEndToEndEvaluationsAndKVPersistence(t *testing.T) {
 		case strings.Contains(bodyStr, "鹈鹕骑着自行车在孙悟空"):
 			writeSSECompleted(w, "好的：\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><text x=\"20\" y=\"50\">21!</text></svg>\n```", 14300, 520, 200)
 		default:
+			var parsed struct {
+				Reasoning struct {
+					Effort string `json:"effort"`
+				} `json:"reasoning"`
+			}
+			_ = json.Unmarshal(rawBody, &parsed)
+			fpSeenEffort.Store(parsed.Reasoning.Effort)
 			fpCallIdx.Add(1)
 			writeSSECompleted(w, modelLikeSeq, 14100, 410, 0)
 		}
@@ -246,13 +258,14 @@ func TestEndToEndEvaluationsAndKVPersistence(t *testing.T) {
 		t.Fatalf("expected candy status=correct, got %+v", candy0)
 	}
 
-	// 2. 执行指纹检测
+	// 2. 执行指纹检测（含 reasoning_effort=xhigh 透传与 Dubias 元数据校验）
 	applyAction(map[string]any{
 		"id":           "cmd-fp-1",
 		"issued_at_ms": time.Now().UnixMilli(),
 		"type":         "run_fingerprint",
 		"account_ids":  []string{"101"},
 		"model":        "gpt-6.1-sol",
+		"effort":       "xhigh",
 		"concurrency":  3,
 	})
 	st = waitStatus(func(s map[string]any) bool {
@@ -265,8 +278,15 @@ func TestEndToEndEvaluationsAndKVPersistence(t *testing.T) {
 		return len(fps) == 1 && a0["running"] == nil
 	})
 	fp0 := st["accounts"].([]any)[0].(map[string]any)["fingerprints"].([]any)[0].(map[string]any)
-	if fp0["status"] != "completed" || fp0["attribution"] == nil {
-		t.Fatalf("expected fingerprint status=completed with attribution, got %+v", fp0)
+	if fp0["status"] != "completed" || fp0["attribution"] == nil || fp0["effort"] != "xhigh" {
+		t.Fatalf("expected fingerprint status=completed effort=xhigh with attribution, got %+v", fp0)
+	}
+	if seenEffort, _ := fpSeenEffort.Load().(string); seenEffort != "xhigh" {
+		t.Fatalf("expected upstream codex request reasoning.effort=xhigh, got %q", seenEffort)
+	}
+	fpCfg, _ := st["fingerprint_config"].(map[string]any)
+	if fpCfg == nil || fpCfg["models_count"] != float64(fingerprint.ModelCount) || fpCfg["built_at"] != fingerprint.BuiltAt {
+		t.Fatalf("unexpected fingerprint_config metadata: %+v", fpCfg)
 	}
 
 	// 3. 执行画鹈鹕（多合一版）

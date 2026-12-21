@@ -146,7 +146,7 @@
       { id: "original", label: "原版（SVG 骑车动画 HTML）", prompt: "" },
       { id: "all-in-one", label: "多合一版（机翼+孙悟空+秦始皇+糖果答案 SVG）", prompt: "" }
     ],
-    fingerprintConfig: { requests: 3, aliases: { "gpt-6.1-sol": "gpt-6-astra", "deepseek-flash": "deepseek-v4.1-flash-1017" } },
+    fingerprintConfig: { requests: 3, aliases: { "gpt-6.1-sol": "gpt-6-astra", "deepseek-flash": "deepseek-v4.1-flash-1214" } },
     savedConfig: {
       proxy_override: "",
       dial_timeout_seconds: 15,
@@ -291,7 +291,7 @@
     (state.savedConfig.custom_models || []).forEach(function (m) { if (m) set.add(m); });
     (state.extraSessionModels || []).forEach(function (m) { if (m) set.add(m); });
     if (set.size === 0) {
-      ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.5", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"].forEach(function (m) { set.add(m); });
+      ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.5", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"].forEach(function (m) { set.add(m); });
     }
     var all = Array.from(set).sort(compareModels);
     var unsuffixed = all.filter(function (m) { return !/[()]/.test(m); });
@@ -674,7 +674,7 @@
         return '<article class="history-card">' +
           '<div class="history-card-head"><div class="result-meta">' +
             metricHTML("calendar", "时间", fmtTime(r.time)) +
-            metricHTML("astroid", "模型", r.model) +
+            metricHTML("astroid", "模型", modelDisplay(r.model, r.effort)) +
           '</div><div class="metrics">' + usageMetricsHTML(r) + "</div></div>" +
           '<div class="history-card-body">' + fpOutcomeHTML(r, null) +
             '<button class="btn ghost compact" type="button" data-fp-detail="' + esc(r.id) + '" data-fp-acct="' + esc(a.id) + '">' +
@@ -699,7 +699,7 @@
           (state.selected.fingerprint.has(a.id) ? "checked " : "") + (isAccountRunnable(a) ? "" : "disabled") + "></label>" +
         renderAccountCell(a, isOpen) +
         "<div>" + resultCell + "</div>" +
-        '<div class="mono" style="font-size:12px;color:var(--muted);">' + esc((a.running && a.running.model) || (last && last.model) || "—") + "</div>" +
+        '<div class="mono" style="font-size:12px;color:var(--muted);">' + esc((a.running && a.running.model) || (last && modelDisplay(last.model, last.effort)) || "—") + "</div>" +
         '<div class="mono" style="font-size:12px;color:var(--muted);">' + esc(last ? fmtTime(last.time, false) : "—") + "</div>" +
         "<div>" + renderActionCell("fingerprint", a) + "</div>" +
       "</div>" + historyHTML + "</div>";
@@ -731,7 +731,7 @@
     var a = rec.attribution;
     var body = '<div class="result-meta" style="margin-bottom:14px;">' +
       '<span class="tag mono">' + esc(acct.name) + "</span>" +
-      metricHTML("astroid", "测试模型", rec.model) +
+      metricHTML("astroid", "测试模型", modelDisplay(rec.model, rec.effort)) +
       metricHTML("calendar", "测试时间", fmtTime(rec.time)) +
       usageMetricsHTML(rec) + "</div>";
 
@@ -1077,6 +1077,11 @@
 
   function renderRuntimeStats() {
     var d = state.statusData || {};
+    var fpCfg = d.fingerprint_config || {};
+    var fpRev = fpCfg.revision ? String(fpCfg.revision).slice(0, 19) + "…" : "—";
+    var fpSummary = fpCfg.models_count
+      ? (fpCfg.models_count + " 模型" + (fpCfg.built_at ? " · " + String(fpCfg.built_at).slice(0, 10) : "") + " (" + fpRev + ")")
+      : fpRev;
     var items = [
       ["插件进程状态", state.runtimeHealthy ? "运行中 (Healthy)" : (state.runtimeMessage || "未运行")],
       ["HostServices v2", d.host_services ? "已连接" : "未连接"],
@@ -1085,7 +1090,7 @@
       ["网关转发请求数", fmtNum(d.requests || 0) + " (失败 " + fmtNum(d.failures || 0) + ")"],
       ["活跃代理连接池", String(d.transports || 0) + " 个"],
       ["运行时长", d.uptime_seconds != null ? d.uptime_seconds + " 秒" : "—"],
-      ["指纹参考库摘要", d.fingerprint_config && d.fingerprint_config.revision ? String(d.fingerprint_config.revision).slice(0, 19) + "…" : "—"]
+      ["Dubias 指纹参考库", fpSummary]
     ];
     $("runtime-stats-dl").innerHTML = items.map(function (pair) {
       return '<div class="stat-item"><dt>' + esc(pair[0]) + '</dt><dd class="mono">' + esc(pair[1]) + "</dd></div>";
@@ -1540,6 +1545,7 @@
       sendAction(Object.assign({
         type: "run_fingerprint",
         model: $("fingerprint-model").value,
+        effort: $("fingerprint-effort").value,
         concurrency: Math.min(3, Math.max(1, parseInt($("fingerprint-concurrency").value, 10) || 3))
       }, target));
     });
@@ -1587,6 +1593,7 @@
             type: "run_fingerprint",
             account_ids: [acctID],
             model: $("fingerprint-model").value,
+            effort: $("fingerprint-effort").value,
             concurrency: Math.min(3, Math.max(1, parseInt($("fingerprint-concurrency").value, 10) || 3))
           });
         } else if (test === "pelican") {
@@ -1771,6 +1778,7 @@
   // ==================== 启动初始化 ====================
   hydrateStaticIcons();
   fillSelect($("candy-effort"), EFFORT_OPTIONS, DEFAULT_EFFORT, DEFAULT_EFFORT);
+  fillSelect($("fingerprint-effort"), [["", "默认（不指定）"]].concat(EFFORT_OPTIONS), "", "");
   fillSelect($("pelican-effort"), EFFORT_OPTIONS, DEFAULT_EFFORT, DEFAULT_EFFORT);
   $("candy-prompt-text").textContent =
     "不使用任何外部工具回答以下问题：\n\n" +
